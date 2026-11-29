@@ -803,6 +803,9 @@ pub async fn download_file(
     state
         .store()
         .remember_download(id, &path.to_string_lossy(), Some(&name))?;
+    // Bubble flip is a frontend cache patch in MessageRow — do not emit
+    // messages-changed here (forward / MCP save_attachment would refetch
+    // the open chat once per file).
     Ok(path)
 }
 

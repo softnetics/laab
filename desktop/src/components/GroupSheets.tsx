@@ -265,17 +265,9 @@ export function InvitationBar({ chat }: { chat: Chat }) {
 /** Over the message box of a chat from someone who is not a friend, until
  *  it is accepted (LINE keeps these in its message request box). */
 export function MessageRequestBar({ chat }: { chat: Chat }) {
-  const [busy, setBusy] = useState(false);
-  const accept = async () => {
-    setBusy(true);
-    try {
-      await api.acceptMessageRequest(chat.id);
-    } catch (e) {
-      notice(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+  // 1:1 person requests also add them as a friend (LINE's bulk accept
+  // rejects those mids); say so before the user confirms.
+  const addsFriend = chat.id.startsWith("u") && chat.kind !== "bot";
   return (
     <div className="flex shrink-0 items-center gap-3 border-t border-black/10 px-4 py-2.5">
       <p className="flex-1 text-[12.5px] text-secondary">
@@ -284,7 +276,6 @@ export function MessageRequestBar({ chat }: { chat: Chat }) {
       {chat.id.startsWith("u") && (
         <button
           className={buttonClass()}
-          disabled={busy}
           onClick={() =>
             setUi({
               confirm: {
@@ -301,7 +292,6 @@ export function MessageRequestBar({ chat }: { chat: Chat }) {
       )}
       <button
         className={buttonClass()}
-        disabled={busy}
         onClick={() =>
           setUi({
             confirm: {
@@ -315,7 +305,19 @@ export function MessageRequestBar({ chat }: { chat: Chat }) {
       >
         ลบ
       </button>
-      <button className={buttonClass(true)} disabled={busy} onClick={accept}>
+      <button
+        className={buttonClass(true)}
+        onClick={() =>
+          setUi({
+            confirm: {
+              title: `ยอมรับคำขอจาก ${chat.name}?`,
+              body: addsFriend ? "จะเพิ่มเป็นเพื่อนด้วย" : undefined,
+              action: "ยอมรับ",
+              run: () => api.acceptMessageRequest(chat.id),
+            },
+          })
+        }
+      >
         ยอมรับ
       </button>
     </div>
