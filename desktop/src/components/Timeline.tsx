@@ -8,16 +8,14 @@ import { dayHeader } from "../lib/time";
 import { buildRows } from "../lib/timeline";
 import type { ChatMember, Message } from "../lib/types";
 import { setUi, ui, useUi } from "../lib/ui";
+import type { Older } from "../lib/older";
 import { MessageRow, NoticeRow, type RowContext } from "./MessageRow";
 import { readerList, type Reader } from "./ReadMark";
 import { Spinner } from "./kit";
 
-const NO_READERS: Reader[] = [];
+export type { Older };
 
-export interface Older {
-  state: "idle" | "loading" | "end" | "error";
-  load: () => void;
-}
+const NO_READERS: Reader[] = [];
 
 export function Timeline({
   messages,

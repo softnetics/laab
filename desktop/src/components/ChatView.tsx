@@ -5,11 +5,12 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, errorText, messageLimit, q, queryClient, setMessageLimit, useChatList, usePeople, useSession } from "../lib/api";
+import { api, errorText, q, useChatList, usePeople, useSession } from "../lib/api";
 import { adjacentChat, isGroup, isKeepMemo } from "../lib/chatList";
 import { findHits } from "../lib/inChatSearch";
 import { closeChat, openChat } from "../lib/nav";
 import { isSealedUnreadable } from "../lib/notices";
+import { useOlder } from "../lib/older";
 import { dismissTop, notice, setUi, ui } from "../lib/ui";
 import { Announcements } from "./Announcements";
 import { Bookmarks } from "./Bookmarks";
@@ -23,7 +24,7 @@ import { popupClass, Spinner } from "./kit";
 import type { DroppedFile, OfficialBadge } from "../lib/types";
 import type { RowContext } from "./MessageRow";
 import { StickerPanel } from "./StickerPanel";
-import { type Older, Timeline } from "./Timeline";
+import { Timeline } from "./Timeline";
 
 // LINE Thailand's names and colors for official account badges.
 const badgeLabel: Record<OfficialBadge, string> = {
@@ -39,33 +40,6 @@ const badgeColor: Record<OfficialBadge, string> = {
 
 /** Something else (a menu or dialog) is open and owns Escape. */
 const overlayOpen = () => !!document.querySelector('[role="menu"], [role="dialog"][data-open], [role="alertdialog"]');
-
-/** Scrolling to the top shows more of the stored messages, then asks LINE
- *  for the page before them, 100 at a time. */
-function useOlder(chatId: string, count: number): Older {
-  const [state, setState] = useState<Older["state"]>("idle");
-  useEffect(() => setState("idle"), [chatId]);
-  const busy = useRef(false);
-  const load = useCallback(async () => {
-    if (busy.current) return;
-    busy.current = true;
-    setState("loading");
-    try {
-      const limit = messageLimit(chatId);
-      const grow = count >= limit ? 200 : await api.olderMessages(chatId);
-      if (grow > 0) {
-        setMessageLimit(chatId, Math.max(limit, count) + grow);
-        await queryClient.refetchQueries({ queryKey: ["messages", chatId] });
-        setState("idle");
-      } else setState("end");
-    } catch {
-      setState("error");
-    } finally {
-      busy.current = false;
-    }
-  }, [chatId, count]);
-  return { state, load };
-}
 
 export function ChatView({ chatId, main }: { chatId: string; main: boolean }) {
   const list = useChatList();
