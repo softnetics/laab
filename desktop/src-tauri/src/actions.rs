@@ -527,8 +527,8 @@ pub async fn find_contact(state: &Arc<AppState>, query: &str) -> Result<FoundCon
         Some(LineLink::Profile(ProfileRef::UserId(id))) => {
             relation.find_contact_by_search_id_or_ticket_v3(id).await
         }
-        // LINE refuses some official accounts' @id here with
-        // NOT_AUTHORIZED_DEVICE; the legacy lookup below finds them.
+        // LINE refuses some @ids here with NOT_AUTHORIZED_DEVICE; the
+        // legacy lookup below finds them without the @.
         Some(LineLink::Profile(ProfileRef::OfficialAccount(id))) => {
             relation
                 .find_contact_by_search_id_or_ticket_v3(&format!("@{}", id.trim_start_matches('@')))
