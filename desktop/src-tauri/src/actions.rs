@@ -16,6 +16,7 @@ use line_rs::client::calendar::{
     self as cal, EventInput, EventTarget, Frequency, InvitationStatus, Reminder, new_event_id,
 };
 use line_rs::link::LineLink;
+use line_rs::{Rejection, RejectionReason};
 use line_rs::rest::translate::TranslateText;
 use line_rs::service::moa::{DownloadPhotoOptions, GetAlbumsOptions, GetPhotosOptions};
 use line_rs::service::relation::{AddFriendByMidOptions, AddFriendVia};
@@ -544,7 +545,19 @@ pub async fn find_contact(state: &Arc<AppState>, query: &str) -> Result<FoundCon
                 return Ok(found(c));
             }
         }
-        Err(e) => tracing::warn!("findContactBySearchIdOrTicketV3: {e}"),
+        Err(e) => {
+            tracing::warn!("findContactBySearchIdOrTicketV3: {e}");
+            // LINE's answer settles it, unless an @ in front of a
+            // personal LINE ID is why nobody was found.
+            let not_found = matches!(
+                e.rejection(),
+                Some(Rejection::Rejected { reason: RejectionReason::NotFound, .. })
+            );
+            let has_at = matches!(&via, Some(FoundVia::SearchId { search_id }) if search_id.starts_with('@'));
+            if (not_found && !has_at) || refusal(&e, Lookup::Find).is_some() {
+                return Err(lookup_error(e));
+            }
+        }
     }
     let talk = l.client.base.talk();
     let by_userid = |id: &str| talk.call("findContactByUserid", tv!({"searchId": id.trim_start_matches('@')}));
@@ -562,18 +575,78 @@ pub async fn find_contact(state: &Arc<AppState>, query: &str) -> Result<FoundCon
 
 const NO_SUCH_USER: &str = "ไม่พบผู้ใช้";
 
-/// The error of a contact lookup, for the user. LINE answers an ID that
-/// nobody uses with `ILLEGAL_ARGUMENT` ("userid is invalid"), or with
-/// `NOT_FOUND`.
-fn lookup_error(e: line_rs::Error) -> anyhow::Error {
-    use line_rs::ErrorCode as C;
-    match e.error_code() {
-        Some(C::IllegalArgument | C::NotFound) => {
-            tracing::info!("contact lookup: {e}");
-            anyhow!(NO_SUCH_USER)
+/// Finding someone, or adding them as a friend.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Find,
+    Add,
+}
+
+/// What to tell the user when RelationService refused for a reason of
+/// its own, or LINE wrote a message for them. `None` for "nobody has this
+/// ID" and for anything else.
+fn refusal(e: &line_rs::Error, action: Lookup) -> Option<String> {
+    use RejectionReason as R;
+    let reason = match e.rejection()? {
+        Rejection::Message { message, .. } if !message.trim().is_empty() => return Some(message),
+        Rejection::Rejected { reason, .. } => reason,
+        _ => return None,
+    };
+    Some(
+        match (reason, action) {
+            (R::SelfContact, Lookup::Find) => "นี่คือ LINE ID ของคุณเอง",
+            (R::SelfContact, Lookup::Add) => "เพิ่มตัวเองเป็นเพื่อนไม่ได้",
+            (R::FeatureRestricted | R::TooManyRequests, Lookup::Find) => {
+                "ค้นหาด้วย ID บ่อยเกินไป ลองใหม่อีกครั้งภายหลัง"
+            }
+            (R::FeatureRestricted | R::TooManyRequests, Lookup::Add) => {
+                "เพิ่มเพื่อนบ่อยเกินไป ลองใหม่อีกครั้งภายหลัง"
+            }
+            (R::TooManyFriends, _) => "มีเพื่อนครบจำนวนที่ LINE กำหนดแล้ว",
+            (R::AgeValidation, _) => "ต้องยืนยันอายุในแอป LINE บนมือถือก่อน",
+            (R::NotPremium, _) => "ต้องใช้ LINE Premium",
+            (R::InvalidTargetUser, Lookup::Add) => "เพิ่มผู้ใช้นี้เป็นเพื่อนไม่ได้",
+            _ => return None,
         }
-        _ => e.into(),
+        .to_string(),
+    )
+}
+
+/// The error of a contact lookup or friend add, for the user; the raw
+/// error goes to the log. LINE answers an ID that nobody uses with a
+/// `NOT_FOUND` rejection, or from the legacy lookup with
+/// `ILLEGAL_ARGUMENT` ("userid is invalid") or `NOT_FOUND`.
+fn relation_error(e: line_rs::Error, action: Lookup) -> anyhow::Error {
+    use line_rs::ErrorCode as C;
+    tracing::info!("contact lookup or add: {}", e.full_message());
+    if let Some(text) = refusal(&e, action) {
+        return anyhow!(text);
     }
+    let not_found = matches!(e.error_code(), Some(C::IllegalArgument | C::NotFound))
+        || matches!(
+            e.rejection(),
+            Some(Rejection::Rejected { reason: RejectionReason::NotFound | RejectionReason::InvalidTargetUser, .. })
+        );
+    if not_found && action == Lookup::Find {
+        return anyhow!(NO_SUCH_USER);
+    }
+    if e.is_network() {
+        return anyhow!("เชื่อมต่อ LINE ไม่ได้ ตรวจสอบอินเทอร์เน็ตแล้วลองใหม่");
+    }
+    if e.is_rate_limited() {
+        return anyhow!(match action {
+            Lookup::Find => "ค้นหาด้วย ID บ่อยเกินไป ลองใหม่อีกครั้งภายหลัง",
+            Lookup::Add => "เพิ่มเพื่อนบ่อยเกินไป ลองใหม่อีกครั้งภายหลัง",
+        });
+    }
+    if e.is_server() || e.rejection().is_some() {
+        return anyhow!("LINE ขัดข้องชั่วคราว ลองใหม่อีกครั้งภายหลัง");
+    }
+    e.into()
+}
+
+fn lookup_error(e: line_rs::Error) -> anyhow::Error {
+    relation_error(e, Lookup::Find)
 }
 
 #[derive(Serialize)]
@@ -720,7 +793,12 @@ pub async fn cover_file(state: &Arc<AppState>, path: &str) -> Result<std::path::
 pub async fn add_friend(state: &Arc<AppState>, mid: &str, via: FoundVia) -> Result<()> {
     let l = line(state).await?;
     let options = AddFriendByMidOptions::new(mid, via.into_line());
-    l.client.base.relation().add_friend_by_mid(options).await?;
+    l.client
+        .base
+        .relation()
+        .add_friend_by_mid(options)
+        .await
+        .map_err(|e| relation_error(e, Lookup::Add))?;
     let s = state.clone();
     tokio::spawn(async move {
         let _ = line::refresh_chats(&s, false).await;
@@ -1916,26 +1994,46 @@ pub async fn delete_album(state: &Arc<AppState>, chat_id: &str, album_id: &str) 
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn a_lookup_of_an_unused_id_says_no_such_user() {
-        let at = |data| line_rs::Error::Request {
-            method: "findContactByUserid".into(),
-            path: "/S4".into(),
-            data,
-        };
-        for data in [
-            tv!({"code": "ILLEGAL_ARGUMENT", "reason": "userid is invalid"}),
-            tv!({"code": "NOT_FOUND"}),
-        ] {
-            assert_eq!(lookup_error(at(data)).to_string(), NO_SUCH_USER);
-        }
-        let other = lookup_error(at(tv!({"code": "INTERNAL_ERROR"}))).to_string();
-        assert!(other.contains("INTERNAL_ERROR"), "{other}");
-    }
-
     use super::*;
     use serde_json::json;
+
+
+    #[test]
+    fn relation_errors_read_as_what_happened() {
+        let at = |path: &str, data| line_rs::Error::Request {
+            method: "m".into(),
+            path: path.into(),
+            data,
+        };
+        let find = |path, data| relation_error(at(path, data), Lookup::Find).to_string();
+        let add = |data| relation_error(at("/RE4", data), Lookup::Add).to_string();
+        // Nobody has this ID: V3's rejection, or the legacy lookup's codes.
+        assert_eq!(find("/RE4", tv!({"rejectionReason": "NOT_FOUND"})), NO_SUCH_USER);
+        assert_eq!(find("/RE4", tv!({"rejectionReason": 8})), NO_SUCH_USER);
+        assert_eq!(
+            find("/S4", tv!({"code": "ILLEGAL_ARGUMENT", "reason": "userid is invalid"})),
+            NO_SUCH_USER
+        );
+        assert_eq!(find("/S4", tv!({"code": "NOT_FOUND"})), NO_SUCH_USER);
+        assert_eq!(find("/RE4", tv!({"rejectionReason": "SELF_CONTACT"})), "นี่คือ LINE ID ของคุณเอง");
+        assert!(find("/RE4", tv!({"rejectionReason": "FEATURE_RESTRICTED"})).contains("บ่อยเกินไป"));
+        assert!(find("/RE4", tv!({"rejectionReason": "TOO_MANY_REQUESTS"})).contains("บ่อยเกินไป"));
+        assert!(find("/S4", tv!({"code": "EXCESSIVE_ACCESS"})).contains("บ่อยเกินไป"));
+        // LINE's own words for the user.
+        assert_eq!(find("/RE4", tv!({"message": "ลองใหม่ภายหลัง"})), "ลองใหม่ภายหลัง");
+        assert!(find("/RE4", tv!({"hint": "h"})).contains("ขัดข้อง"));
+        assert!(find("/S4", tv!({"code": "INTERNAL_ERROR"})).contains("ขัดข้อง"));
+        assert!(find("/RE4", tv!({"rejectionReason": "MALFORMED_REQUEST"})).contains("ขัดข้อง"));
+        // Adding a friend.
+        assert_eq!(add(tv!({"rejectionReason": "TOO_MANY_FRIENDS"})), "มีเพื่อนครบจำนวนที่ LINE กำหนดแล้ว");
+        assert_eq!(add(tv!({"rejectionReason": "INVALID_TARGET_USER"})), "เพิ่มผู้ใช้นี้เป็นเพื่อนไม่ได้");
+        assert_eq!(add(tv!({"rejectionReason": "SELF_CONTACT"})), "เพิ่มตัวเองเป็นเพื่อนไม่ได้");
+        assert_eq!(add(tv!({"rejectionReason": "AGE_VALIDATION"})), "ต้องยืนยันอายุในแอป LINE บนมือถือก่อน");
+        assert!(add(tv!({"rejectionReason": "TOO_MANY_REQUESTS"})).contains("เพิ่มเพื่อนบ่อยเกินไป"));
+        // Anything else keeps its text.
+        let other = find("/S4", tv!({"code": "NOT_A_MEMBER"}));
+        assert!(other.contains("NOT_A_MEMBER"), "{other}");
+    }
 
     #[test]
     fn found_via_from_the_ui_names_where_they_were_found() {

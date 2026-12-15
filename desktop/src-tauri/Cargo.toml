@@ -17,7 +17,7 @@ tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
-line-rs = { git = "https://github.com/softnetics/line-rs", rev = "884203cb747193d83b476460a7a3a5e611f197bb" }
+line-rs = { git = "https://github.com/softnetics/line-rs", rev = "72f31b35439cfb1241ecac6d4546250ba64cb169" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
