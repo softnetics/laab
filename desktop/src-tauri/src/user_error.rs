@@ -22,9 +22,32 @@ pub fn text(e: &anyhow::Error) -> String {
     }
 }
 
+/// LINE refused a request for a reason LAAB has no words for.
+pub const REFUSED: &str = "LINE ไม่รับคำขอนี้";
+
 /// The text for a line-rs error.
 pub fn line_text(e: &Error) -> String {
-    known(e).unwrap_or_else(|| e.to_string())
+    known(e).unwrap_or_else(|| refused(e).unwrap_or_else(|| e.to_string()))
+}
+
+/// [`REFUSED`] with the code LINE sent, for a reply LAAB has no words for.
+/// The whole reply goes to the log; the code is what the user can quote.
+fn refused(e: &Error) -> Option<String> {
+    let Error::Request { data, .. } = e else {
+        return None;
+    };
+    let code = match &data["code"] {
+        line_rs::Value::Int(n) => Some(n.to_string()),
+        v => v.as_str().map(str::to_owned),
+    }
+    .or_else(|| match e.rejection() {
+        Some(Rejection::Rejected { reason, .. }) => Some(reason.name().to_owned()),
+        _ => None,
+    });
+    Some(match code {
+        Some(code) => format!("{REFUSED} ({code})"),
+        None => REFUSED.into(),
+    })
 }
 
 fn known(e: &Error) -> Option<String> {
@@ -113,9 +136,23 @@ mod tests {
     }
 
     #[test]
-    fn other_codes_and_laab_s_own_errors_keep_their_text() {
-        let other = line_text(&talk(tv!({"code": "NOT_FOUND"})));
-        assert!(other.contains("NOT_FOUND"), "{other}");
+    fn other_codes_read_as_refused_with_the_code() {
+        assert_eq!(
+            line_text(&talk(tv!({"code": "ILLEGAL_ARGUMENT", "reason": "bad request"}))),
+            "LINE ไม่รับคำขอนี้ (ILLEGAL_ARGUMENT)"
+        );
+        assert_eq!(line_text(&talk(tv!({"code": 9999}))), "LINE ไม่รับคำขอนี้ (9999)");
+        assert_eq!(line_text(&talk(tv!({"reason": "x"}))), REFUSED);
+        let relation = Error::Request {
+            method: "addFriendByMid".into(),
+            path: "/RE4".into(),
+            data: tv!({"rejectionReason": "MALFORMED_REQUEST"}),
+        };
+        assert_eq!(line_text(&relation), "LINE ไม่รับคำขอนี้ (MALFORMED_REQUEST)");
+    }
+
+    #[test]
+    fn laab_s_own_errors_keep_their_text() {
         assert_eq!(text(&anyhow::anyhow!("ไม่พบผู้ใช้")), "ไม่พบผู้ใช้");
         let wrapped = anyhow::Error::from(talk(tv!({"code": "NOT_A_MEMBER"}))).context("leaving the group");
         assert_eq!(text(&wrapped), "คุณไม่ได้เป็นสมาชิกของแชทนี้แล้ว");

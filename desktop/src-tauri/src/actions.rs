@@ -395,28 +395,14 @@ pub async fn announce(
 // -- people -----------------------------------------------------------------
 
 /// Block or unblock with RelationService (`blockRelation`,
-/// `unblockRelation`); the legacy Talk calls if it fails.
+/// `unblockRelation`).
 pub async fn set_blocked(state: &Arc<AppState>, mid: &str, blocked: bool) -> Result<()> {
     let l = line(state).await?;
     let relation = l.client.base.relation();
-    let result = if blocked {
-        relation.block_relation(mid).await
-    } else {
-        relation.unblock_relation(mid, None).await
-    };
-    let Err(e) = result else { return Ok(()) };
-    tracing::warn!("blockRelation/unblockRelation: {e}");
-    let seq = talk_seq(&l).await?;
-    let talk = l.client.base.talk();
     if blocked {
-        talk.call("blockContact", tv!({"reqSeq": seq, "id": mid}))
-            .await?;
+        relation.block_relation(mid).await?;
     } else {
-        talk.call(
-            "unblockContact",
-            tv!({"reqSeq": seq, "id": mid, "reference": ""}),
-        )
-        .await?;
+        relation.unblock_relation(mid, None).await?;
     }
     Ok(())
 }
@@ -505,72 +491,53 @@ fn found_contact(json: &Json) -> Option<FoundContact> {
 }
 
 /// Find someone by LINE ID or a line.me / line:// profile link, with
-/// `findContactBySearchIdOrTicketV3`.
-/// The legacy Talk lookups stay as a fallback.
+/// `findContactBySearchIdOrTicketV3`. A LINE ID is sent in lower case.
 pub async fn find_contact(state: &Arc<AppState>, query: &str) -> Result<FoundContact> {
     use line_rs::link::ProfileRef;
     let l = line(state).await?;
     let query = query.trim();
     let relation = l.client.base.relation();
-    let link = LineLink::parse(query);
-    let via = match &link {
-        Some(LineLink::Profile(ProfileRef::Ticket(t))) => Some(FoundVia::Ticket { ticket: t.clone() }),
-        Some(LineLink::Profile(ProfileRef::UserId(id))) => Some(FoundVia::SearchId { search_id: id.clone() }),
-        Some(LineLink::Profile(ProfileRef::OfficialAccount(id))) => Some(FoundVia::SearchId {
-            search_id: format!("@{}", id.trim_start_matches('@')),
-        }),
-        Some(_) => None,
-        None => Some(FoundVia::SearchId { search_id: query.to_string() }),
-    };
-    let found = |c: FoundContact| FoundContact { via: via.clone(), ..c };
-    let v3 = match &link {
-        Some(LineLink::Profile(ProfileRef::Ticket(t))) => relation.find_contact_by_ticket_v3(t).await,
-        Some(LineLink::Profile(ProfileRef::UserId(id))) => {
-            relation.find_contact_by_search_id_or_ticket_v3(id).await
+    let search_id = match LineLink::parse(query) {
+        Some(LineLink::Profile(ProfileRef::Ticket(ticket))) => {
+            let v = relation.find_contact_by_ticket_v3(&ticket).await.map_err(lookup_error)?;
+            return contact_found(&v, FoundVia::Ticket { ticket });
         }
-        // An official account's @id is found here; a personal LINE ID
-        // with an @ in front is not, and the legacy lookup below drops
-        // the @.
+        Some(LineLink::Profile(ProfileRef::UserId(id))) => id,
         Some(LineLink::Profile(ProfileRef::OfficialAccount(id))) => {
-            relation
-                .find_contact_by_search_id_or_ticket_v3(&format!("@{}", id.trim_start_matches('@')))
-                .await
+            format!("@{}", id.trim_start_matches('@'))
         }
         Some(_) => bail!("ลิงก์นี้ไม่ใช่ลิงก์เพิ่มเพื่อน"),
-        None => relation.find_contact_by_search_id_or_ticket_v3(query).await,
-    };
-    match v3 {
-        Ok(v) => {
-            if let Some(c) = found_contact(&v.to_json()) {
-                return Ok(found(c));
-            }
-        }
-        Err(e) => {
-            tracing::warn!("findContactBySearchIdOrTicketV3: {e}");
-            // LINE's answer settles it, unless an @ in front of a
-            // personal LINE ID is why nobody was found.
-            let not_found = matches!(
-                e.rejection(),
-                Some(Rejection::Rejected { reason: RejectionReason::NotFound, .. })
-            );
-            let has_at = matches!(&via, Some(FoundVia::SearchId { search_id }) if search_id.starts_with('@'));
-            if (not_found && !has_at) || refusal(&e, Lookup::Find).is_some() {
-                return Err(lookup_error(e));
-            }
-        }
+        None => query.to_string(),
     }
-    let talk = l.client.base.talk();
-    let by_userid = |id: &str| talk.call("findContactByUserid", tv!({"searchId": id.trim_start_matches('@')}));
-    let raw = match link {
-        // resolve_link would only repeat the lookup that just failed.
-        Some(LineLink::Profile(ProfileRef::OfficialAccount(id))) => by_userid(&id).await,
-        Some(link @ LineLink::Profile(_)) => l.client.base.resolve_link(&link).await,
-        _ => by_userid(query).await,
+    .to_lowercase();
+    let mut used = search_id.clone();
+    let mut result = relation.find_contact_by_search_id_or_ticket_v3(&search_id).await;
+    // An official account's @id is found with the @. People also write a
+    // personal LINE ID with one, and LINE knows that ID only without it.
+    if let (Err(e), Some(bare)) = (&result, search_id.strip_prefix('@'))
+        && is_not_found(e)
+        && !bare.is_empty()
+    {
+        used = bare.to_string();
+        result = relation.find_contact_by_search_id_or_ticket_v3(bare).await;
     }
-    .map_err(lookup_error)?;
-    found_contact(&raw.to_json())
-        .map(found)
+    let v = result.map_err(lookup_error)?;
+    contact_found(&v, FoundVia::SearchId { search_id: used })
+}
+
+/// The contact in a `GetContactV3Response`, found `via` that.
+fn contact_found(v: &Value, via: FoundVia) -> Result<FoundContact> {
+    found_contact(&v.to_json())
+        .map(|c| FoundContact { via: Some(via), ..c })
         .ok_or_else(|| anyhow!(NO_SUCH_USER))
+}
+
+/// RelationService found no one with that search id.
+fn is_not_found(e: &line_rs::Error) -> bool {
+    matches!(
+        e.rejection(),
+        Some(Rejection::Rejected { reason: RejectionReason::NotFound, .. })
+    )
 }
 
 const NO_SUCH_USER: &str = "ไม่พบผู้ใช้";
@@ -605,7 +572,8 @@ fn refusal(e: &line_rs::Error, action: Lookup) -> Option<String> {
             (R::TooManyFriends, _) => "มีเพื่อนครบจำนวนที่ LINE กำหนดแล้ว",
             (R::AgeValidation, _) => "ต้องยืนยันอายุในแอป LINE บนมือถือก่อน",
             (R::NotPremium, _) => "ต้องใช้ LINE Premium",
-            (R::InvalidTargetUser, Lookup::Add) => "เพิ่มผู้ใช้นี้เป็นเพื่อนไม่ได้",
+            (R::InvalidTargetUser | R::MalformedRequest, Lookup::Add) => "เพิ่มผู้ใช้นี้เป็นเพื่อนไม่ได้",
+            (R::NotFound, Lookup::Add) => "ไม่พบผู้ใช้นี้",
             _ => return None,
         }
         .to_string(),
@@ -625,7 +593,10 @@ fn relation_error(e: line_rs::Error, action: Lookup) -> anyhow::Error {
     let not_found = matches!(e.error_code(), Some(C::IllegalArgument | C::NotFound))
         || matches!(
             e.rejection(),
-            Some(Rejection::Rejected { reason: RejectionReason::NotFound | RejectionReason::InvalidTargetUser, .. })
+            Some(Rejection::Rejected {
+                reason: RejectionReason::NotFound | RejectionReason::InvalidTargetUser | RejectionReason::MalformedRequest,
+                ..
+            })
         );
     if not_found && action == Lookup::Find {
         return anyhow!(NO_SUCH_USER);
@@ -639,9 +610,10 @@ fn relation_error(e: line_rs::Error, action: Lookup) -> anyhow::Error {
             Lookup::Add => "เพิ่มเพื่อนบ่อยเกินไป ลองใหม่อีกครั้งภายหลัง",
         });
     }
-    if e.is_server() || e.rejection().is_some() {
+    if e.is_server() {
         return anyhow!(crate::user_error::SERVER);
     }
+    // Shown as `REFUSED` with LINE's code or reason.
     e.into()
 }
 
@@ -663,29 +635,17 @@ pub struct ContactProfile {
 }
 
 /// Someone's profile card: `getContactsV3` for the name, status message
-/// and friend/blocked state (the legacy
-/// `getContact` if V3 fails), the home profile for the cover. The cover is
+/// and friend/blocked state, the home profile for the cover. The cover is
 /// a best effort: without it the card falls back to the profile picture.
 pub async fn contact_profile(state: &Arc<AppState>, mid: &str) -> Result<ContactProfile> {
     let l = line(state).await?;
-    let mut card = match l
+    let v = l
         .client
         .base
         .relation()
         .get_contacts_v3(&[mid.to_string()], None)
-        .await
-    {
-        Ok(v) => profile_from_v3(&v.to_json(), mid),
-        Err(e) => {
-            tracing::warn!("getContactsV3 {mid}: {e}");
-            None
-        }
-    };
-    if card.is_none() {
-        let c = l.client.base.talk().get_contact(mid).await?.to_json();
-        card = Some(profile_from_contact(&c, mid));
-    }
-    let mut card = card.expect("set above");
+        .await?;
+    let mut card = profile_from_v3(&v.to_json(), mid).ok_or_else(|| anyhow!(NO_SUCH_USER))?;
     let home = line_rs::rest::home::HomeProfileQuery {
         home_id: mid.into(),
         ..Default::default()
@@ -721,35 +681,6 @@ fn profile_from_v3(json: &Json, mid: &str) -> Option<ContactProfile> {
         friend: has(&r["friendDetail"]),
         blocked: has(&r["blockDetail"]),
     })
-}
-
-/// A profile card from the legacy `getContact`.
-fn profile_from_contact(c: &Json, mid: &str) -> ContactProfile {
-    // ContactStatus: FRIEND 1, FRIEND_BLOCKED 2, RECOMMEND_BLOCKED 4,
-    // DELETED_BLOCKED 6. It arrives as a number or as the enum name.
-    let status = c["status"]
-        .as_i64()
-        .or_else(|| {
-            c["status"].as_str().map(|s| match s {
-                "FRIEND" => 1,
-                "FRIEND_BLOCKED" => 2,
-                "RECOMMEND_BLOCKED" => 4,
-                "DELETED_BLOCKED" => 6,
-                _ => 0,
-            })
-        })
-        .unwrap_or(0);
-    ContactProfile {
-        mid: mid.into(),
-        name: str_of(&c["displayNameOverridden"])
-            .or_else(|| str_of(&c["displayName"]))
-            .unwrap_or_else(|| mid.into()),
-        picture: str_of(&c["picturePath"]),
-        status_message: str_of(&c["statusMessage"]).filter(|s| !s.trim().is_empty()),
-        cover: None,
-        friend: matches!(status, 1 | 2),
-        blocked: matches!(status, 2 | 4 | 6),
-    }
 }
 
 /// The cover's OBS path (see [`obs_path`]) in a home profile response.
@@ -2023,16 +1954,19 @@ mod tests {
         assert_eq!(find("/RE4", tv!({"message": "ลองใหม่ภายหลัง"})), "ลองใหม่ภายหลัง");
         assert!(find("/RE4", tv!({"hint": "h"})).contains("ขัดข้อง"));
         assert!(find("/S4", tv!({"code": "INTERNAL_ERROR"})).contains("ขัดข้อง"));
-        assert!(find("/RE4", tv!({"rejectionReason": "MALFORMED_REQUEST"})).contains("ขัดข้อง"));
+        // A search id LINE can't read is one nobody has.
+        assert_eq!(find("/RE4", tv!({"rejectionReason": "MALFORMED_REQUEST"})), NO_SUCH_USER);
         // Adding a friend.
         assert_eq!(add(tv!({"rejectionReason": "TOO_MANY_FRIENDS"})), "มีเพื่อนครบจำนวนที่ LINE กำหนดแล้ว");
         assert_eq!(add(tv!({"rejectionReason": "INVALID_TARGET_USER"})), "เพิ่มผู้ใช้นี้เป็นเพื่อนไม่ได้");
+        assert_eq!(add(tv!({"rejectionReason": "MALFORMED_REQUEST"})), "เพิ่มผู้ใช้นี้เป็นเพื่อนไม่ได้");
+        assert_eq!(add(tv!({"rejectionReason": "NOT_FOUND"})), "ไม่พบผู้ใช้นี้");
         assert_eq!(add(tv!({"rejectionReason": "SELF_CONTACT"})), "เพิ่มตัวเองเป็นเพื่อนไม่ได้");
         assert_eq!(add(tv!({"rejectionReason": "AGE_VALIDATION"})), "ต้องยืนยันอายุในแอป LINE บนมือถือก่อน");
         assert!(add(tv!({"rejectionReason": "TOO_MANY_REQUESTS"})).contains("เพิ่มเพื่อนบ่อยเกินไป"));
-        // Anything else keeps its text.
-        let other = find("/S4", tv!({"code": "NOT_A_MEMBER"}));
-        assert!(other.contains("NOT_A_MEMBER"), "{other}");
+        // Anything else keeps its error, which the UI shows with its code.
+        let other = relation_error(at("/RE4", tv!({"rejectionReason": "TRACKING_META_QRCODE_FAVORED"})), Lookup::Add);
+        assert_eq!(crate::user_error::text(&other), "LINE ไม่รับคำขอนี้ (TRACKING_META_QRCODE_FAVORED)");
     }
 
     #[test]
@@ -2139,8 +2073,6 @@ mod tests {
         assert_eq!((p.name.as_str(), p.status_message.as_deref()), ("A", Some(" hi ")));
         assert!(p.friend && p.blocked);
         assert!(profile_from_v3(&reply, "u2").is_none());
-        let legacy = profile_from_contact(&json!({"displayName": "B", "status": "FRIEND_BLOCKED"}), "u2");
-        assert!(legacy.friend && legacy.blocked);
     }
 
     #[test]

@@ -1226,111 +1226,34 @@ pub fn contacts_from_v3(json: &Json) -> Vec<ContactInfo> {
         .collect()
 }
 
-/// Find every `Contact`-shaped object in a response. `getContacts`,
-/// `getContactsV2` and `getContactsV3` nest them differently.
-pub fn contacts_from(json: &Json) -> Vec<ContactInfo> {
-    fn walk(v: &Json, out: &mut Vec<ContactInfo>, depth: usize) {
-        if depth > 8 {
-            return;
-        }
-        match v {
-            Json::Array(a) => a.iter().for_each(|x| walk(x, out, depth + 1)),
-            Json::Object(o) => {
-                let mid = o.get("mid").and_then(str_of);
-                let name = o
-                    .get("displayNameOverridden")
-                    .and_then(str_of)
-                    .or_else(|| o.get("displayName").and_then(str_of))
-                    .or_else(|| o.get("profileName").and_then(str_of));
-                if let (Some(mid), Some(name)) = (mid, name) {
-                    let ty = o.get("type").map(|t| t.to_string()).unwrap_or_default();
-                    let settings = o.get("settings").and_then(Json::as_i64);
-                    out.push(ContactInfo {
-                        mid,
-                        name,
-                        picture: o.get("picturePath").and_then(str_of),
-                        bot: ty.contains("BOT")
-                            || o.get("capableBuddy").and_then(Json::as_bool) == Some(true),
-                        // CONTACT_SETTING_NOTIFICATION_DISABLE is bit 1.
-                        muted: settings.map(|s| s & 1 == 1),
-                        ..Default::default()
-                    });
-                    return;
-                }
-                o.values().for_each(|x| walk(x, out, depth + 1));
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    walk(json, &mut out, 0);
-    out
-}
-
-/// Contacts by mid: `getContactsV3` on RelationService, then the legacy
-/// `getContacts` / `getContactsV2` for a chunk V3 refuses.
+/// Contacts by mid, from `getContactsV3` on RelationService.
 pub async fn fetch_contacts(line: &Line, mids: &[String]) -> Vec<ContactInfo> {
     let mut out = Vec::new();
     for chunk in mids.chunks(50) {
         match line.client.base.relation().get_contacts_v3(chunk, None).await {
-            Ok(v) => {
-                let found = contacts_from_v3(&v.to_json());
-                if !found.is_empty() {
-                    out.extend(found);
-                    continue;
-                }
-            }
+            Ok(v) => out.extend(contacts_from_v3(&v.to_json())),
             Err(e) => tracing::warn!("getContactsV3: {e}"),
-        }
-        let talk = line.client.base.talk();
-        match talk.get_contacts(chunk).await {
-            Ok(v) => out.extend(contacts_from(&v.to_json())),
-            Err(e) => {
-                tracing::warn!("getContacts: {e}");
-                match talk.get_contacts_v2(chunk).await {
-                    Ok(v) => out.extend(contacts_from(&v.to_json())),
-                    Err(e) => tracing::warn!("getContactsV2: {e}"),
-                }
-            }
         }
     }
     out
 }
 
-/// Every friend's mid, users and official accounts, from RelationService;
-/// the legacy `getAllContactIds` if that fails. `None` when neither
-/// answers.
+/// Every friend's mid, users and official accounts, from RelationService.
+/// `None` when it doesn't answer.
 async fn friend_mids(line: &Line) -> Option<Vec<String>> {
     let relation = line.client.base.relation();
-    match relation.all_user_friend_ids().await {
-        Ok(mut mids) => {
-            match relation.all_bot_friend_ids().await {
-                Ok(bots) => mids.extend(bots),
-                Err(e) => tracing::warn!("getBotFriendIds: {e}"),
-            }
-            return Some(mids);
-        }
-        Err(e) => tracing::warn!("getUserFriendIds: {e}"),
-    }
-    match line
-        .client
-        .base
-        .talk()
-        .get_all_contact_ids(tv!({"syncReason": "INTERNAL"}))
-        .await
-    {
-        Ok(v) => Some(
-            v.as_list()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|m| m.as_str().map(str::to_string))
-                .collect(),
-        ),
+    let mut mids = match relation.all_user_friend_ids().await {
+        Ok(mids) => mids,
         Err(e) => {
-            tracing::warn!("getAllContactIds: {e}");
-            None
+            tracing::warn!("getUserFriendIds: {e}");
+            return None;
         }
+    };
+    match relation.all_bot_friend_ids().await {
+        Ok(bots) => mids.extend(bots),
+        Err(e) => tracing::warn!("getBotFriendIds: {e}"),
     }
+    Some(mids)
 }
 
 // ---------------------------------------------------------------------------

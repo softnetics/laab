@@ -986,25 +986,14 @@ pub async fn set_muted(state: S<'_>, chat_id: String, muted: bool) -> R<()> {
     let Some(l) = s.line().await else {
         return Ok(());
     };
-    // 1:1 chats: updateNotificationSetting;
-    // the legacy contact setting if that fails.
+    // 1:1 chats: updateNotificationSetting.
     let result = if chat_id.starts_with('u') {
-        match l
-            .client
+        l.client
             .base
             .talk()
             .update_notification_setting(&chat_id, muted)
             .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                tracing::warn!("updateNotificationSetting: {e}");
-                match l.client.get_user(&chat_id).await {
-                    Ok(u) => u.set_notification_disabled(muted).await,
-                    Err(e) => Err(e),
-                }
-            }
-        }
+            .map(|_| ())
     } else {
         l.chat(&chat_id).set_muted(muted).await.map(|_| ())
     };
