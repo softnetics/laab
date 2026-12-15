@@ -527,7 +527,9 @@ pub async fn find_contact(state: &Arc<AppState>, query: &str) -> Result<FoundCon
         Some(LineLink::Profile(ProfileRef::UserId(id))) => {
             relation.find_contact_by_search_id_or_ticket_v3(id).await
         }
-        // An official account's @id as a search id is unverified.
+        // An official account's @id is found here; a personal LINE ID
+        // with an @ in front is not, and the legacy lookup below drops
+        // the @.
         Some(LineLink::Profile(ProfileRef::OfficialAccount(id))) => {
             relation
                 .find_contact_by_search_id_or_ticket_v3(&format!("@{}", id.trim_start_matches('@')))
@@ -544,16 +546,13 @@ pub async fn find_contact(state: &Arc<AppState>, query: &str) -> Result<FoundCon
         }
         Err(e) => tracing::warn!("findContactBySearchIdOrTicketV3: {e}"),
     }
+    let talk = l.client.base.talk();
+    let by_userid = |id: &str| talk.call("findContactByUserid", tv!({"searchId": id.trim_start_matches('@')}));
     let raw = match link {
+        // resolve_link would only repeat the lookup that just failed.
+        Some(LineLink::Profile(ProfileRef::OfficialAccount(id))) => by_userid(&id).await?,
         Some(link @ LineLink::Profile(_)) => l.client.base.resolve_link(&link).await?,
-        _ => {
-            let id = query.trim_start_matches('@');
-            l.client
-                .base
-                .talk()
-                .call("findContactByUserid", tv!({"searchId": id}))
-                .await?
-        }
+        _ => by_userid(query).await?,
     };
     found_contact(&raw.to_json())
         .map(found)
