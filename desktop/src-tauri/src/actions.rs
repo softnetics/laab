@@ -550,13 +550,30 @@ pub async fn find_contact(state: &Arc<AppState>, query: &str) -> Result<FoundCon
     let by_userid = |id: &str| talk.call("findContactByUserid", tv!({"searchId": id.trim_start_matches('@')}));
     let raw = match link {
         // resolve_link would only repeat the lookup that just failed.
-        Some(LineLink::Profile(ProfileRef::OfficialAccount(id))) => by_userid(&id).await?,
-        Some(link @ LineLink::Profile(_)) => l.client.base.resolve_link(&link).await?,
-        _ => by_userid(query).await?,
-    };
+        Some(LineLink::Profile(ProfileRef::OfficialAccount(id))) => by_userid(&id).await,
+        Some(link @ LineLink::Profile(_)) => l.client.base.resolve_link(&link).await,
+        _ => by_userid(query).await,
+    }
+    .map_err(lookup_error)?;
     found_contact(&raw.to_json())
         .map(found)
-        .ok_or_else(|| anyhow!("ไม่พบผู้ใช้"))
+        .ok_or_else(|| anyhow!(NO_SUCH_USER))
+}
+
+const NO_SUCH_USER: &str = "ไม่พบผู้ใช้";
+
+/// The error of a contact lookup, for the user. LINE answers an ID that
+/// nobody uses with `ILLEGAL_ARGUMENT` ("userid is invalid"), or with
+/// `NOT_FOUND`.
+fn lookup_error(e: line_rs::Error) -> anyhow::Error {
+    use line_rs::ErrorCode as C;
+    match e.error_code() {
+        Some(C::IllegalArgument | C::NotFound) => {
+            tracing::info!("contact lookup: {e}");
+            anyhow!(NO_SUCH_USER)
+        }
+        _ => e.into(),
+    }
 }
 
 #[derive(Serialize)]
@@ -1899,6 +1916,24 @@ pub async fn delete_album(state: &Arc<AppState>, chat_id: &str, album_id: &str) 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_lookup_of_an_unused_id_says_no_such_user() {
+        let at = |data| line_rs::Error::Request {
+            method: "findContactByUserid".into(),
+            path: "/S4".into(),
+            data,
+        };
+        for data in [
+            tv!({"code": "ILLEGAL_ARGUMENT", "reason": "userid is invalid"}),
+            tv!({"code": "NOT_FOUND"}),
+        ] {
+            assert_eq!(lookup_error(at(data)).to_string(), NO_SUCH_USER);
+        }
+        let other = lookup_error(at(tv!({"code": "INTERNAL_ERROR"}))).to_string();
+        assert!(other.contains("INTERNAL_ERROR"), "{other}");
+    }
+
     use super::*;
     use serde_json::json;
 
