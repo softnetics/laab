@@ -37,6 +37,7 @@ mod store;
 mod stream;
 mod traffic_lights;
 mod usage;
+mod user_error;
 mod vault;
 
 use std::sync::Arc;

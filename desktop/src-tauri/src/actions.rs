@@ -631,7 +631,7 @@ fn relation_error(e: line_rs::Error, action: Lookup) -> anyhow::Error {
         return anyhow!(NO_SUCH_USER);
     }
     if e.is_network() {
-        return anyhow!("เชื่อมต่อ LINE ไม่ได้ ตรวจสอบอินเทอร์เน็ตแล้วลองใหม่");
+        return anyhow!(crate::user_error::NETWORK);
     }
     if e.is_rate_limited() {
         return anyhow!(match action {
@@ -640,7 +640,7 @@ fn relation_error(e: line_rs::Error, action: Lookup) -> anyhow::Error {
         });
     }
     if e.is_server() || e.rejection().is_some() {
-        return anyhow!("LINE ขัดข้องชั่วคราว ลองใหม่อีกครั้งภายหลัง");
+        return anyhow!(crate::user_error::SERVER);
     }
     e.into()
 }

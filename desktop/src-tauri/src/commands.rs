@@ -20,7 +20,19 @@ use crate::store::{Bookmark, Draft};
 type S<'a> = State<'a, Arc<AppState>>;
 type R<T> = Result<T, String>;
 
-fn err(e: impl std::fmt::Display) -> String {
+/// The text the UI (or an MCP client) shows for a failed command. A LINE
+/// error reads as what happened ([`crate::user_error`]); the raw error goes
+/// to the log.
+fn err<E: std::fmt::Display + 'static>(e: E) -> String {
+    let any = &e as &dyn std::any::Any;
+    if let Some(line) = any.downcast_ref::<line_rs::Error>() {
+        tracing::info!("command failed: {}", line.full_message());
+        return crate::user_error::line_text(line);
+    }
+    if let Some(e) = any.downcast_ref::<anyhow::Error>() {
+        tracing::info!("command failed: {e:#}");
+        return crate::user_error::text(e);
+    }
     e.to_string()
 }
 
@@ -37,7 +49,7 @@ fn send_failed(state: &AppState, action: crate::usage::Action, e: impl Into<line
     if matches!(&e, line_rs::Error::Crypto(m) if m.contains("E2EE self-check failed")) {
         return "ผู้รับจะเปิดข้อความที่เข้ารหัสนี้ไม่ได้ จึงยังไม่ได้ส่ง ลองออกจากระบบแล้วเข้าสู่ระบบใหม่".into();
     }
-    e.to_string()
+    crate::user_error::line_text(&e)
 }
 
 #[tauri::command]
@@ -999,7 +1011,7 @@ pub async fn set_muted(state: S<'_>, chat_id: String, muted: bool) -> R<()> {
     if let Err(e) = result {
         s.store().set_muted(&chat_id, before).map_err(err)?;
         s.chats_changed();
-        return Err(format!("ตั้งค่าการแจ้งเตือนไม่สำเร็จ: {e}"));
+        return Err(format!("ตั้งค่าการแจ้งเตือนไม่สำเร็จ: {}", err(e)));
     }
     Ok(())
 }
@@ -1261,7 +1273,7 @@ async fn post_back(state: &S<'_>, chat_id: &str, message_id: Option<String>, url
         .talk()
         .send_postback_url(url, chat_id, message_id.as_deref(), from.as_deref())
         .await
-        .map_err(|e| format!("ส่งคำตอบให้บอทไม่สำเร็จ: {e}"))?;
+        .map_err(|e| format!("ส่งคำตอบให้บอทไม่สำเร็จ: {}", err(e)))?;
     Ok(())
 }
 
@@ -1701,7 +1713,7 @@ pub async fn unsend(state: S<'_>, message_id: String) -> R<()> {
     }
     crate::actions::unsend(&s, &message_id)
         .await
-        .map_err(|e| format!("ยกเลิกข้อความไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("ยกเลิกข้อความไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -1715,7 +1727,7 @@ pub async fn edit_message(
     let s = live!(state);
     crate::actions::edit(&s, &chat_id, &message_id, &text, &mentions.unwrap_or_default())
         .await
-        .map_err(|e| format!("แก้ไขข้อความไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("แก้ไขข้อความไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -1724,7 +1736,7 @@ pub async fn translate(state: S<'_>, text: String, target: String) -> R<String> 
     let s = live!(state);
     crate::actions::translate(&s, &text, &target)
         .await
-        .map_err(|e| format!("แปลไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("แปลไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -1732,7 +1744,7 @@ pub async fn save_to_keep(state: S<'_>, chat_id: String, message_id: String) -> 
     let s = live!(state);
     crate::actions::save_to_keep(&s, &chat_id, &message_id)
         .await
-        .map_err(|e| format!("บันทึกลง Keep ไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("บันทึกลง Keep ไม่สำเร็จ: {}", err(e)))
 }
 
 /// A chat a forward or a shared contact couldn't reach, and why.
@@ -1775,7 +1787,7 @@ pub async fn hide_chat(state: S<'_>, chat_id: String) -> R<()> {
     }
     crate::actions::hide_chat(&s, &chat_id)
         .await
-        .map_err(|e| format!("ซ่อนแชทไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("ซ่อนแชทไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -1789,7 +1801,7 @@ pub async fn delete_history(state: S<'_>, chat_id: String) -> R<()> {
     }
     crate::actions::delete_history(&s, &chat_id)
         .await
-        .map_err(|e| format!("ลบประวัติแชทไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("ลบประวัติแชทไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -1805,7 +1817,7 @@ pub async fn announce(state: S<'_>, chat_id: String, message_id: String, text: S
     let s = live!(state);
     crate::actions::announce(&s, &chat_id, &message_id, &text)
         .await
-        .map_err(|e| format!("ตั้งประกาศไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("ตั้งประกาศไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -1833,7 +1845,7 @@ pub async fn add_friend(state: S<'_>, mid: String, via: crate::actions::FoundVia
     let s = live!(state);
     crate::actions::add_friend(&s, &mid, via)
         .await
-        .map_err(|e| format!("เพิ่มเพื่อนไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("เพิ่มเพื่อนไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -2040,7 +2052,7 @@ pub async fn leave_group(state: S<'_>, chat_id: String) -> R<()> {
     l.chat(&chat_id)
         .leave()
         .await
-        .map_err(|e| format!("ออกจากกลุ่มไม่สำเร็จ: {e}"))?;
+        .map_err(|e| format!("ออกจากกลุ่มไม่สำเร็จ: {}", err(e)))?;
     s.store().hide_chat(&chat_id).map_err(err)?;
     s.chats_changed();
     Ok(())
@@ -2051,7 +2063,7 @@ pub async fn accept_message_request(state: S<'_>, chat_id: String) -> R<()> {
     let s = live!(state);
     crate::actions::accept_message_request(&s, &chat_id)
         .await
-        .map_err(|e| format!("ยอมรับข้อความไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("ยอมรับข้อความไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -2059,7 +2071,7 @@ pub async fn delete_message_request(state: S<'_>, chat_id: String) -> R<()> {
     let s = live!(state);
     crate::actions::delete_message_request(&s, &chat_id)
         .await
-        .map_err(|e| format!("ลบคำขอข้อความไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("ลบคำขอข้อความไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -2067,7 +2079,7 @@ pub async fn accept_invitation(state: S<'_>, chat_id: String) -> R<()> {
     let s = live!(state);
     crate::actions::accept_invitation(&s, &chat_id)
         .await
-        .map_err(|e| format!("เข้ากลุ่มไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("เข้ากลุ่มไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -2075,7 +2087,7 @@ pub async fn reject_invitation(state: S<'_>, chat_id: String) -> R<()> {
     let s = live!(state);
     crate::actions::reject_invitation(&s, &chat_id)
         .await
-        .map_err(|e| format!("ปฏิเสธคำเชิญไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("ปฏิเสธคำเชิญไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -2083,7 +2095,7 @@ pub async fn create_group(state: S<'_>, name: String, mids: Vec<String>) -> R<St
     let s = live!(state);
     crate::actions::create_group(&s, &name, &mids)
         .await
-        .map_err(|e| format!("สร้างกลุ่มไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("สร้างกลุ่มไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -2091,7 +2103,7 @@ pub async fn invite_members(state: S<'_>, chat_id: String, mids: Vec<String>) ->
     let s = live!(state);
     crate::actions::invite_members(&s, &chat_id, &mids)
         .await
-        .map_err(|e| format!("เชิญไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("เชิญไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -2099,7 +2111,7 @@ pub async fn remove_member(state: S<'_>, chat_id: String, mid: String) -> R<()> 
     let s = live!(state);
     crate::actions::remove_member(&s, &chat_id, &mid)
         .await
-        .map_err(|e| format!("ลบสมาชิกไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("ลบสมาชิกไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -2107,7 +2119,7 @@ pub async fn cancel_invitation(state: S<'_>, chat_id: String, mids: Vec<String>)
     let s = live!(state);
     crate::actions::cancel_invitation(&s, &chat_id, &mids)
         .await
-        .map_err(|e| format!("ยกเลิกคำเชิญไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("ยกเลิกคำเชิญไม่สำเร็จ: {}", err(e)))
 }
 
 #[tauri::command]
@@ -2115,7 +2127,7 @@ pub async fn rename_group(state: S<'_>, chat_id: String, name: String) -> R<()> 
     let s = live!(state);
     crate::actions::rename_group(&s, &chat_id, &name)
         .await
-        .map_err(|e| format!("เปลี่ยนชื่อกลุ่มไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("เปลี่ยนชื่อกลุ่มไม่สำเร็จ: {}", err(e)))
 }
 
 /// People invited to a group who have not joined yet (load `members`
@@ -2351,7 +2363,7 @@ pub async fn add_comment(
     let s = live!(state);
     crate::actions::add_comment(&s, &chat_id, &post_id, &text, author_mid.as_deref())
         .await
-        .map_err(|e| format!("แสดงความคิดเห็นไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("แสดงความคิดเห็นไม่สำเร็จ: {}", err(e)))
 }
 
 /// Returns an attachment's bytes for copying a photo to the clipboard.

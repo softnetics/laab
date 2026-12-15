@@ -126,7 +126,7 @@ fn token_dead(text: &str) -> bool {
         || text.contains("MUST_REFRESH_V3_TOKEN")
 }
 
-const EXPIRED: &str = "session หมดอายุ เข้าสู่ระบบใหม่";
+const EXPIRED: &str = crate::user_error::SESSION_ENDED;
 
 /// The session `line` belongs to is over: stop it, forget the token and
 /// show the login screen. The cache and the E2EE keys stay for the next
@@ -222,7 +222,7 @@ pub async fn start(state: Arc<AppState>) {
                 s.status = if auth_error(&e) {
                     EXPIRED.into()
                 } else {
-                    format!("เชื่อม LINE ไม่สำเร็จ: {e}")
+                    format!("เชื่อม LINE ไม่สำเร็จ: {}", crate::user_error::line_text(&e))
                 };
             });
         }
@@ -273,7 +273,7 @@ pub async fn login_qr(state: Arc<AppState>) -> Result<()> {
                 s.state = "signed_out".into();
                 s.qr_url = None;
                 s.pin = None;
-                s.status = format!("เข้าสู่ระบบไม่สำเร็จ: {e}");
+                s.status = format!("เข้าสู่ระบบไม่สำเร็จ: {}", crate::user_error::line_text(&e));
             });
             Err(anyhow!("{e}"))
         }
@@ -321,7 +321,7 @@ pub async fn login_password(
             state.update_session(|s| {
                 s.state = "signed_out".into();
                 s.pin = None;
-                s.status = format!("เข้าสู่ระบบไม่สำเร็จ: {e}");
+                s.status = format!("เข้าสู่ระบบไม่สำเร็จ: {}", crate::user_error::line_text(&e));
             });
             Err(anyhow!("{e}"))
         }
