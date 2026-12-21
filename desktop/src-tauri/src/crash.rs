@@ -212,7 +212,10 @@ fn send_panics(state: &AppState, status: Status) {
 // -------------------------------------------------------- macOS crash logs
 
 fn diagnostic_reports() -> Option<PathBuf> {
-    Some(dirs::home_dir()?.join("Library/Logs/DiagnosticReports"))
+    #[cfg(target_os = "macos")]
+    { Some(dirs::home_dir()?.join("Library/Logs/DiagnosticReports")) }
+    #[cfg(not(target_os = "macos"))]
+    { None }
 }
 
 /// Native crashes macOS recorded since the last check.

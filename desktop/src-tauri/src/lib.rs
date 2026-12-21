@@ -38,6 +38,10 @@ mod stream;
 mod traffic_lights;
 mod usage;
 mod vault;
+#[cfg(target_os = "windows")]
+mod windows_pipe;
+#[cfg(target_os = "windows")]
+mod windows_media;
 
 use std::sync::Arc;
 
@@ -129,6 +133,14 @@ fn alert(message: &str, info: &str) {
             alert.runModal();
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let message = wide(message);
+        let info = wide(info);
+        unsafe { MessageBoxW(std::ptr::null_mut(), info.as_ptr(), message.as_ptr(), MB_OK | MB_ICONERROR) };
+    }
 }
 
 /// `LAAB mcp`: pipe stdio to the running app's MCP server.
@@ -155,7 +167,23 @@ pub fn run() {
     tracing::info!("LAAB starting");
     let demo = std::env::args().any(|a| a == "--demo") || std::env::var_os("LAAB_DEMO").is_some();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        for arg in &args {
+            if arg.starts_with("laab://") {
+                open_deep_link(app, arg);
+            }
+        }
+        if !args.iter().any(|a| a == "--background") {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }
+    }));
+    builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -174,6 +202,12 @@ pub fn run() {
             });
         })
         .setup(move |app| {
+            #[cfg(target_os = "windows")]
+            if std::env::args().any(|a| a == "--background") {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+            }
             let paths = paths::Paths::resolve(demo)?;
             logfile::start(&paths.root);
             crash::install(&paths.root);

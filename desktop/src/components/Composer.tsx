@@ -3,6 +3,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, errorText } from "../lib/api";
 import { readClipboardPng } from "../lib/clipboardImage";
+import { isWindows } from "../lib/platform";
 import {
   ALL_MEMBER,
   backspaceMention,
@@ -362,7 +363,7 @@ export const Composer = forwardRef<
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     const plain = !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey;
     const silent = e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey;
-    if (pendingImages.length && !(pickerOpen && candidates.length) && e.key === "Enter" && (plain || silent || (e.metaKey && !e.shiftKey))) {
+    if (pendingImages.length && !(pickerOpen && candidates.length) && e.key === "Enter" && (plain || silent || ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey))) {
       e.preventDefault();
       void send(silent);
       return;
@@ -391,7 +392,7 @@ export const Composer = forwardRef<
       onStep(e.key === "ArrowDown" ? 1 : -1);
       return;
     }
-    if (e.key === "Enter" && (plain || silent || (e.metaKey && !e.shiftKey))) {
+    if (e.key === "Enter" && (plain || silent || ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey))) {
       e.preventDefault();
       void send(silent);
       return;
@@ -582,7 +583,7 @@ export const Composer = forwardRef<
         >
           <kbd className={kbd}>⏎</kbd> ส่ง
           <span className="mx-1 text-separator">|</span>
-          <kbd className={kbd}>⌥⏎</kbd> ส่งแบบไม่มีการแจ้งเตือน
+          <kbd className={kbd}>{isWindows ? "Alt+⏎" : "⌥⏎"}</kbd> ส่งแบบไม่มีการแจ้งเตือน
         </span>
         {toolbarExtra}
         <button

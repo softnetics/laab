@@ -2,6 +2,7 @@ import { invoke as tauriInvoke, type InvokeArgs, type InvokeOptions } from "@tau
 import { listen } from "@tauri-apps/api/event";
 import { QueryClient, queryOptions, useQuery } from "@tanstack/react-query";
 import { useEffect } from "react";
+import { isWindows } from "./platform";
 import { translateTarget } from "./translate";
 import { setUi } from "./ui";
 import type { ViewerPayload } from "./viewer";
@@ -316,7 +317,7 @@ export function useBackendEvents() {
   }, []);
 }
 
-const MEDIA = "media://localhost";
+const MEDIA = isWindows ? "http://media.localhost" : "media://localhost";
 
 export const mediaUrl = {
   avatar: (mid: string, picture?: string | null, local?: string | null) =>

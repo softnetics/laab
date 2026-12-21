@@ -12,6 +12,8 @@ use crate::state::{AppState, Focus};
 /// ตั้งค่า > การแจ้งเตือน, shared by every device). Empty until read: every
 /// switch then counts as on.
 static SETTINGS: Mutex<Option<NotificationSettings>> = Mutex::new(None);
+#[cfg(target_os = "windows")]
+static WINDOWS_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 pub fn set_settings(settings: Option<NotificationSettings>) {
     *SETTINGS.lock().unwrap() = settings;
@@ -234,7 +236,58 @@ fn post(
     });
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn post(
+    app: tauri::AppHandle,
+    title: String,
+    subtitle: Option<String>,
+    text: String,
+    chat_id: String,
+) {
+    use std::sync::LazyLock;
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::core::{HSTRING, IInspectable};
+
+    static TOASTS: LazyLock<Mutex<Vec<ToastNotification>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+    let Some(id) = WINDOWS_ID.get().cloned() else { return };
+    fn escape(s: &str) -> String {
+        s.chars().filter(|c| *c >= ' ' || matches!(c, '\n' | '\t' | '\r')).map(|c| match c {
+            '&' => "&amp;".into(), '<' => "&lt;".into(), '>' => "&gt;".into(),
+            '"' => "&quot;".into(), '\'' => "&apos;".into(), _ => c.to_string(),
+        }).collect()
+    }
+    std::thread::spawn(move || {
+        let Some(_apartment) = crate::windows_media::Apartment::enter() else { return };
+        let show = || -> windows::core::Result<()> {
+            let xml = XmlDocument::new()?;
+            let subtitle = subtitle.map(|s| format!("<text>{}</text>", escape(&s))).unwrap_or_default();
+            xml.LoadXml(&HSTRING::from(format!(
+                "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text>{subtitle}<text>{}</text></binding></visual></toast>",
+                escape(&title), escape(&text)
+            )))?;
+            let toast = ToastNotification::CreateToastNotification(&xml)?;
+            toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
+                let _ = app.emit("open-chat", serde_json::json!({ "chatId": chat_id }));
+                Ok(())
+            }))?;
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(id))?.Show(&toast)?;
+            let mut toasts = TOASTS.lock().unwrap();
+            if toasts.len() == 64 { toasts.remove(0); }
+            toasts.push(toast);
+            Ok(())
+        };
+        if let Err(e) = show() { tracing::warn!("Windows notification: {e}"); }
+    });
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn post(
     _app: tauri::AppHandle,
     _title: String,
@@ -249,6 +302,8 @@ pub fn setup(identifier: &str) {
     {
         let _ = mac_notification_sys::set_application(identifier);
     }
+    #[cfg(target_os = "windows")]
+    let _ = WINDOWS_ID.set(identifier.to_string());
     let _ = identifier;
 }
 

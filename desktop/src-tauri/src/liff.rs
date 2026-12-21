@@ -156,15 +156,28 @@ fn normalize_locale(raw: &str) -> Option<String> {
     })
 }
 
-/// The Mac's locale (`AppleLocale`), read once.
-fn mac_locale() -> Option<String> {
-    static MAC: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    MAC.get_or_init(|| {
+/// The system locale, read once.
+fn system_locale() -> Option<String> {
+    static LOCALE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LOCALE.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+            let mut buf = [0u16; 85];
+            let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+            return (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
+                .and_then(|s| normalize_locale(&s));
+        }
+        #[cfg(target_os = "macos")]
+        {
         let out = std::process::Command::new("defaults")
             .args(["read", "-g", "AppleLocale"])
             .output()
             .ok()?;
         normalize_locale(String::from_utf8_lossy(&out.stdout).trim())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        None
     })
     .clone()
 }
@@ -176,7 +189,7 @@ pub fn lang() -> String {
         .lock()
         .unwrap()
         .clone()
-        .or_else(mac_locale)
+        .or_else(system_locale)
         .unwrap_or_else(|| "th_TH".into())
 }
 
@@ -483,7 +496,6 @@ fn open_window_at(
         .title("LIFF")
         .inner_size(420.0, 760.0)
         .min_inner_size(320.0, 420.0)
-        .user_agent(&user_agent(client))
         .on_page_load(|w, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Finished {
                 crate::liff_titlebar::refresh(&w);
@@ -512,7 +524,12 @@ fn open_window_at(
             let bare = s.split('#').next().unwrap_or(s).to_string();
             match u.scheme() {
                 "laab-devtools" => {
-                    let _ = crate::liff_devtools::open(&nav_app2, Some(&nav_label2));
+                    // WebView2 can deadlock if a window is created in a navigation
+                    // handler. Create it outside the UI callback.
+                    let (app, label) = (nav_app2.clone(), nav_label2.clone());
+                    tauri::async_runtime::spawn(async move {
+                        let _ = crate::liff_devtools::open(&app, Some(&label));
+                    });
                     false
                 }
                 "laab-nav" => {
@@ -621,6 +638,11 @@ fn open_window_at(
                 }
             }
         });
+    // On Windows, web links use WebView2's own browser identity. LIFF client
+    // views still need the LINE user agent on every platform.
+    if client || !cfg!(target_os = "windows") {
+        builder = builder.user_agent(&user_agent(client));
+    }
     builder = builder
         .initialization_script(crate::liff_devtools::CAPTURE)
         .initialization_script(OPEN_BLANK_LINKS);

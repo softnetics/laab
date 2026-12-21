@@ -1,0 +1,17 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "LAAB",
+        "width": 1100,
+        "height": 720,
+        "minWidth": 760,
+        "minHeight": 480
+      }
+    ]
+  },
+  "bundle": {
+    "targets": ["nsis"]
+  }
+}

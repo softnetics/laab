@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   test:
-    # macOS because the app only targets macOS; Tauri on Linux would need WebKitGTK.
+    # Keep the required "test" check on macOS.
     runs-on: macos-15
     timeout-minutes: 40
     steps:
@@ -46,3 +46,39 @@ jobs:
       - name: Backend
         working-directory: desktop/src-tauri
         run: cargo test
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+      - name: Frontend
+        working-directory: desktop
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm build
+      - name: Backend and Windows installer
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Push-Location desktop/src-tauri
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          Push-Location desktop
+          pnpm tauri build --debug --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

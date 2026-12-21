@@ -50,8 +50,10 @@ const shell = (w: string) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/
 
 /** How to add LAAB to Claude Code and to apps configured with JSON. */
 export function setupSnippets(setup: McpSetup) {
-  const env = setup.env.map(([k, v]) => `-e ${shell(`${k}=${v}`)} `).join("");
-  const claudeCode = `claude mcp add laab ${env}-- ${[setup.command, ...setup.args].map(shell).join(" ")}`;
+  const windows = /^[a-z]:[\\/]|^\\\\/i.test(setup.command);
+  const quote = windows ? (s: string) => `'${s.replace(/'/g, "''")}'` : shell;
+  const env = setup.env.map(([k, v]) => `-e ${quote(`${k}=${v}`)} `).join("");
+  const claudeCode = `claude mcp add laab ${env}-- ${[setup.command, ...setup.args].map(quote).join(" ")}`;
   const server: Record<string, unknown> = { command: setup.command, args: setup.args };
   if (setup.env.length) server.env = Object.fromEntries(setup.env);
   const json = JSON.stringify({ mcpServers: { laab: server } }, null, 2);

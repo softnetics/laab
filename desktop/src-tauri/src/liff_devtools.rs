@@ -314,17 +314,17 @@ pub fn open(app: &AppHandle, focus: Option<&str>) -> tauri::Result<()> {
         let _ = w.unminimize();
         w.set_focus()?;
     } else {
-        WebviewWindowBuilder::new(
+        let window = WebviewWindowBuilder::new(
             app,
             WINDOW,
             WebviewUrl::App("index.html#/liff-devtools".into()),
         )
         .title("LIFF DevTools")
         .inner_size(960.0, 620.0)
-        .min_inner_size(640.0, 360.0)
-        .title_bar_style(tauri::TitleBarStyle::Overlay)
-        .hidden_title(true)
-        .build()?;
+        .min_inner_size(640.0, 360.0);
+        #[cfg(target_os = "macos")]
+        let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+        window.build()?;
     }
     if let Some(label) = focus {
         let _ = app.emit_to(WINDOW, "liff-dev-focus", label);
@@ -440,12 +440,12 @@ pub const CAPTURE: &str = r#"(function(){
   addEventListener('DOMContentLoaded', function() { push('page', 'info', 'DOMContentLoaded'); });
   addEventListener('load', function() { push('page', 'info', 'load · ' + document.title); });
   addEventListener('keydown', function(e) {
-    if (e.altKey && e.metaKey && (e.key === 'l' || e.key === 'L' || e.code === 'KeyL')) {
+    if (e.altKey && (e.metaKey || e.ctrlKey) && (e.key === 'l' || e.key === 'L' || e.code === 'KeyL')) {
       e.preventDefault();
       location.href = 'laab-devtools://open';
       return;
     }
-    if (!e.metaKey || e.altKey || e.ctrlKey || e.shiftKey) return;
+    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
     var nav = e.code === 'BracketLeft' ? 'back' : e.code === 'BracketRight' ? 'forward'
       : (e.key === 'r' || e.key === 'R' || e.code === 'KeyR') ? 'reload' : null;
     if (nav) {

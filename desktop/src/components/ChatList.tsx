@@ -307,7 +307,7 @@ function Tabs() {
       {/* LINE for Mac: tabs in the title-bar row; the search box under them
           lines up with the chat header. */}
       <div
-        className="drag flex h-[60px] items-start gap-[18px] overflow-x-auto px-4 pt-[16px] [scrollbar-width:none]"
+        className="drag tabs-title-inset flex h-[60px] items-start gap-[18px] overflow-x-auto px-4 pt-[16px] [scrollbar-width:none]"
         data-tauri-drag-region
       >
         {tabs.map((t) => (

@@ -523,6 +523,7 @@ fn too_large(kind: ObjType) -> String {
 
 /// An audio clip's length, from macOS's `afinfo`. LINE shows a clip sent
 /// without one as 0:00.
+#[cfg(target_os = "macos")]
 async fn audio_duration_ms(path: &std::path::Path) -> Option<u64> {
     let out = tokio::process::Command::new("/usr/bin/afinfo")
         .arg(path)
@@ -540,6 +541,15 @@ async fn audio_duration_ms(path: &std::path::Path) -> Option<u64> {
         .ok()?;
     (secs.is_finite() && secs > 0.0).then(|| (secs * 1000.0).round() as u64)
 }
+
+#[cfg(target_os = "windows")]
+async fn audio_duration_ms(path: &std::path::Path) -> Option<u64> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || crate::windows_media::audio_duration(&path)).await.ok().flatten()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+async fn audio_duration_ms(_: &std::path::Path) -> Option<u64> { None }
 
 fn file_name(path: &str) -> &str {
     std::path::Path::new(path)
@@ -1333,14 +1343,14 @@ pub fn liff_dev_eval(app: tauri::AppHandle, label: String, code: String) -> R<()
 }
 
 #[tauri::command]
-pub fn open_liff_devtools(app: tauri::AppHandle, focus: Option<String>) -> R<()> {
+pub async fn open_liff_devtools(app: tauri::AppHandle, focus: Option<String>) -> R<()> {
     crate::liff_devtools::open(&app, focus.as_deref()).map_err(err)
 }
 
 /// `reload`, `inspect`, `close`, `reopen` (fresh tokens) or `web` (as a
 /// plain page) for the LIFF window `label`.
 #[tauri::command]
-pub fn liff_dev_action(state: S<'_>, label: String, action: String) -> R<()> {
+pub async fn liff_dev_action(state: S<'_>, label: String, action: String) -> R<()> {
     let s = state.inner().clone();
     let session = crate::liff_devtools::session(&label).ok_or("ไม่พบหน้าต่าง LIFF นี้")?;
     let requested = session.info["requestedUrl"]
@@ -1416,25 +1426,26 @@ pub async fn liff_share(
     Ok(result)
 }
 
+// Window-building commands must be async. On Windows, WebView2 can deadlock
+// when a webview is created inside a synchronous command's UI callback.
 /// Open a chat in its own window.
 #[tauri::command]
-pub fn open_chat_window(app: tauri::AppHandle, chat_id: String, title: String) -> R<()> {
+pub async fn open_chat_window(app: tauri::AppHandle, chat_id: String, title: String) -> R<()> {
     let label = format!("chat-{}", crate::media::safe_name(&chat_id));
     if let Some(w) = app.get_webview_window(&label) {
         return w.set_focus().map_err(err);
     }
-    WebviewWindowBuilder::new(
+    let window = WebviewWindowBuilder::new(
         &app,
         &label,
         WebviewUrl::App(format!("index.html#/window/{chat_id}").into()),
     )
     .title(title)
     .inner_size(460.0, 760.0)
-    .min_inner_size(420.0, 420.0)
-    .title_bar_style(tauri::TitleBarStyle::Overlay)
-    .hidden_title(true)
-    .build()
-    .map_err(err)?;
+    .min_inner_size(420.0, 420.0);
+    #[cfg(target_os = "macos")]
+    let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+    window.build().map_err(err)?;
     Ok(())
 }
 
@@ -2215,7 +2226,7 @@ fn aux_route(
 }
 
 #[tauri::command]
-pub fn open_aux_window(
+pub async fn open_aux_window(
     app: tauri::AppHandle,
     kind: String,
     chat_id: String,
@@ -2241,18 +2252,17 @@ pub fn open_aux_window(
         "calendar" => (360.0, 643.0),
         _ => (327.0, 643.0),
     };
-    WebviewWindowBuilder::new(
+    let window = WebviewWindowBuilder::new(
         &app,
         &label,
         WebviewUrl::App(format!("index.html#{route}").into()),
     )
     .title(title)
     .inner_size(w, h)
-    .min_inner_size(300.0, 400.0)
-    .title_bar_style(tauri::TitleBarStyle::Overlay)
-    .hidden_title(true)
-    .build()
-    .map_err(err)?;
+    .min_inner_size(300.0, 400.0);
+    #[cfg(target_os = "macos")]
+    let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+    window.build().map_err(err)?;
     Ok(())
 }
 
@@ -2268,7 +2278,7 @@ pub async fn older_messages(state: S<'_>, chat_id: String) -> R<usize> {
 
 /// Show photos and videos in LAAB's viewer window, opening it on first use.
 #[tauri::command]
-pub fn open_viewer(app: tauri::AppHandle, state: S<'_>, payload: serde_json::Value) -> R<()> {
+pub async fn open_viewer(app: tauri::AppHandle, state: S<'_>, payload: serde_json::Value) -> R<()> {
     use tauri::Emitter;
     *state.viewer.lock().unwrap_or_else(|e| e.into_inner()) = payload.clone();
     if let Some(w) = app.get_webview_window("viewer") {

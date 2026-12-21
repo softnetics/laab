@@ -14,6 +14,7 @@ pub const PREVIEW_MAX: u32 = 640;
 pub const THUMB_PIXELS: u64 = 250_000;
 
 /// JPEG quality of a photo's or video's thumbnail.
+#[cfg(target_os = "macos")]
 const THUMB_QUALITY: f64 = 0.8;
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -27,6 +28,7 @@ pub struct Probe {
 
 /// Width and height as shown: EXIF orientations 5 to 8 turn the picture
 /// on its side.
+#[cfg(any(target_os = "macos", test))]
 fn oriented(width: u32, height: u32, orientation: i64) -> (u32, u32) {
     if (5..=8).contains(&orientation) {
         (height, width)
@@ -38,7 +40,7 @@ fn oriented(width: u32, height: u32, orientation: i64) -> (u32, u32) {
 /// Longer side of the thumbnail of a `width`×`height` photo: the photo's
 /// own when it has no more than [`THUMB_PIXELS`], else scaled down to that
 /// many pixels, keeping its shape.
-fn thumb_side(width: u32, height: u32) -> u32 {
+pub(crate) fn thumb_side(width: u32, height: u32) -> u32 {
     let longer = width.max(height);
     let area = u64::from(width) * u64::from(height);
     if area <= THUMB_PIXELS {
@@ -49,6 +51,7 @@ fn thumb_side(width: u32, height: u32) -> u32 {
 }
 
 /// A clip's length in whole milliseconds, if it has one.
+#[cfg(any(target_os = "macos", test))]
 fn millis(seconds: f64) -> Option<u64> {
     (seconds.is_finite() && seconds > 0.0).then(|| (seconds * 1000.0).round() as u64)
 }
@@ -57,7 +60,7 @@ fn millis(seconds: f64) -> Option<u64> {
 /// [`THUMB_PIXELS`]).
 pub async fn image(path: &Path) -> Probe {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || mac::image(&path))
+    tokio::task::spawn_blocking(move || platform::image(&path))
         .await
         .unwrap_or_default()
 }
@@ -66,13 +69,13 @@ pub async fn image(path: &Path) -> Probe {
 /// pixels on its longer side.
 pub async fn video(path: &Path) -> Probe {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || mac::video(&path))
+    tokio::task::spawn_blocking(move || platform::video(&path))
         .await
         .unwrap_or_default()
 }
 
-#[cfg(not(target_os = "macos"))]
-mod mac {
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod platform {
     use super::Probe;
     use std::path::Path;
 
@@ -84,8 +87,11 @@ mod mac {
     }
 }
 
+#[cfg(target_os = "windows")]
+use crate::windows_media as platform;
+
 #[cfg(target_os = "macos")]
-mod mac {
+mod platform {
     use super::{PREVIEW_MAX, Probe, millis, oriented};
     use std::path::Path;
 
@@ -267,7 +273,7 @@ mod tests {
         assert_eq!(millis(-1.0), None);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[tokio::test]
     async fn reads_a_png_header() {
         // 3x2 PNG.

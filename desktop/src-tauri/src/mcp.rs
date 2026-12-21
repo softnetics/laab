@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
@@ -348,17 +349,24 @@ pub fn shutdown(state: &AppState) {
     }
 }
 
+#[cfg(unix)]
 fn inode(path: &std::path::Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path).ok().map(|m| m.ino())
 }
 
 /// Delete the socket file only if it is still the one this instance bound.
+#[cfg(unix)]
 fn remove_own_socket(path: &std::path::Path) {
     let ours = lock(&RT.socket).take();
     if ours.is_some() && inode(path) == ours {
         let _ = std::fs::remove_file(path);
     }
+}
+
+#[cfg(not(unix))]
+fn remove_own_socket(_path: &std::path::Path) {
+    lock(&RT.socket).take();
 }
 
 pub fn activity() -> Vec<Activity> {
@@ -410,7 +418,7 @@ pub fn setup(state: &AppState) -> Setup {
         .map(|d| vec![("LAAB_DATA_DIR".to_string(), d)])
         .unwrap_or_default();
     Setup {
-        listening: lock(&RT.listener).is_some() && state.paths.mcp_socket().exists(),
+        listening: lock(&RT.listener).is_some() && lock(&RT.socket).is_some(),
         clients: *lock(&RT.clients),
         socket: state.paths.mcp_socket().to_string_lossy().into_owned(),
         command: std::env::current_exe()
@@ -517,6 +525,7 @@ pub fn clip(s: &str, n: usize) -> String {
 
 // ---------------------------------------------------------------- server
 
+#[cfg(unix)]
 async fn listen(state: Arc<AppState>) {
     let path = state.paths.mcp_socket();
     // A LAAB that is quitting still answers for a moment; wait for it
@@ -567,8 +576,54 @@ async fn listen(state: Arc<AppState>) {
     }
 }
 
-async fn serve(state: Arc<AppState>, stream: UnixStream) {
-    let (read, mut write) = stream.into_split();
+#[cfg(target_os = "windows")]
+async fn listen(state: Arc<AppState>) {
+    let path = state.paths.mcp_socket();
+    let mut pipe = match crate::windows_pipe::create(&path, true) {
+        Ok(pipe) => pipe,
+        Err(e) => {
+            tracing::warn!("MCP pipe {}: {e}", path.display());
+            return;
+        }
+    };
+    *lock(&RT.socket) = Some(0);
+    tracing::info!("MCP listening");
+    let mut conns = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = pipe.connect() => {
+                if let Err(e) = accepted {
+                    tracing::warn!("MCP connect: {e}");
+                    break;
+                }
+                // Keep an instance open while a client is being served.
+                let next = match crate::windows_pipe::create(&path, false) {
+                    Ok(next) => next,
+                    Err(e) => {
+                        tracing::warn!("MCP pipe: {e}");
+                        break;
+                    }
+                };
+                let stream = std::mem::replace(&mut pipe, next);
+                *lock(&RT.clients) += 1;
+                let s = state.clone();
+                conns.spawn(async move {
+                    serve(s, stream).await;
+                    let mut n = lock(&RT.clients);
+                    *n = n.saturating_sub(1);
+                });
+            }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+        }
+    }
+    lock(&RT.socket).take();
+}
+
+async fn serve<S>(state: Arc<AppState>, stream: S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (read, mut write) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(async move {
         while let Some(mut line) = rx.recv().await {
@@ -586,6 +641,11 @@ async fn serve(state: Arc<AppState>, stream: UnixStream) {
         tokio::select! {
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { break };
+                #[cfg(target_os = "windows")]
+                if line == "\0LAAB_EOF" {
+                    while calls.join_next().await.is_some() {}
+                    break;
+                }
                 if line.trim().is_empty() {
                     continue;
                 }

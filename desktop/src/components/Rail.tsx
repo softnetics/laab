@@ -8,6 +8,7 @@ import { openChat } from "../lib/nav";
 import { notice, setUi, useUi } from "../lib/ui";
 import { ALL_CALENDARS } from "../lib/calendar";
 import { checkNow } from "../lib/updater";
+import { isWindows } from "../lib/platform";
 import { BookmarkIcon, BubbleIcon, CalendarIcon, MoreIcon, PersonIcon, PersonPlusIcon } from "./Icons";
 import { itemClass, popupClass, Separator } from "./kit";
 
@@ -111,7 +112,7 @@ export function Rail() {
               {dev && (
                 <Menu.Item className={itemClass} onClick={() => api.openLiffDevtools().catch((e) => notice(errorText(e)))}>
                   LIFF DevTools
-                  <span className="ml-auto text-secondary">⌥⌘L</span>
+                  <span className="ml-auto text-secondary">{isWindows ? "Ctrl+Alt+L" : "⌥⌘L"}</span>
                 </Menu.Item>
               )}
               {analytics && analytics !== "unavailable" && (
@@ -131,9 +132,11 @@ export function Rail() {
                 ล้าง cache
                 {cacheBytes != null && <span className="ml-auto text-secondary">{megabytes(cacheBytes)}</span>}
               </Menu.Item>
-              <Menu.Item className={itemClass} onClick={() => checkNow(notice)}>
-                ตรวจหาอัปเดต
-              </Menu.Item>
+              {!isWindows && (
+                <Menu.Item className={itemClass} onClick={() => checkNow(notice)}>
+                  ตรวจหาอัปเดต
+                </Menu.Item>
+              )}
               {analytics && analytics !== "unavailable" && (
                 <Menu.Item className={itemClass} onClick={() => setUi({ sheet: { kind: "report", messageId: null } })}>
                   รายงานปัญหา…

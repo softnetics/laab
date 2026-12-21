@@ -8,6 +8,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { useEffect, useRef, useState } from "react";
 import { api, errorText, q, useChatList, usePeople, useSession } from "../lib/api";
 import { isGroup } from "../lib/chatList";
+import { modKey } from "../lib/platform";
 import { fullStamp } from "../lib/time";
 import type { ViewerItem, ViewerPayload } from "../lib/viewer";
 import {
@@ -105,13 +106,13 @@ export function Viewer() {
           {photo && (
             <>
               <span className="mx-1.5 h-5 w-px bg-white/30" />
-              <Tool title="ย่อ (⌘-)" onClick={() => zoomBy(0.8)}>
+              <Tool title={`ย่อ (${modKey}-)`} onClick={() => zoomBy(0.8)}>
                 <MinusIcon size={20} />
               </Tool>
-              <Tool title="ขยาย (⌘=)" onClick={() => zoomBy(1.25)}>
+              <Tool title={`ขยาย (${modKey}=)`} onClick={() => zoomBy(1.25)}>
                 <PlusIcon size={20} />
               </Tool>
-              <Tool title="พอดีหน้าต่าง (⌘0)" onClick={() => setView((v) => ({ ...FIT, rotate: v.rotate }))}>
+              <Tool title={`พอดีหน้าต่าง (${modKey}0)`} onClick={() => setView((v) => ({ ...FIT, rotate: v.rotate }))}>
                 <FitIcon size={19} />
               </Tool>
               <Tool title="หมุน" onClick={() => setView((v) => ({ ...v, rotate: v.rotate - 90 }))}>

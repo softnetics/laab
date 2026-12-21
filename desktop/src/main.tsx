@@ -8,6 +8,7 @@ import ReactDOM from "react-dom/client";
 import { reportUncaughtErrors } from "./lib/analytics";
 import { queryClient, useBackendEvents } from "./lib/api";
 import { router } from "./router";
+import { isWindows } from "./lib/platform";
 import "./index.css";
 
 function App() {
@@ -20,6 +21,7 @@ function App() {
   );
 }
 
+document.documentElement.dataset.platform = isWindows ? "windows" : "macos";
 reportUncaughtErrors();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(

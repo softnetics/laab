@@ -33,6 +33,18 @@ describe("resolve", () => {
 });
 
 describe("setupSnippets", () => {
+  it("quotes Windows paths for PowerShell", () => {
+    const { claudeCode, json } = setupSnippets({
+      listening: true,
+      clients: 0,
+      socket: "pipe",
+      command: "C:\\Program Files\\LAAB\\laab.exe",
+      args: ["mcp"],
+      env: [["LAAB_DATA_DIR", "C:\\Users\\O'Brien\\Laab"]],
+    });
+    expect(claudeCode).toBe("claude mcp add laab -e 'LAAB_DATA_DIR=C:\\Users\\O''Brien\\Laab' -- 'C:\\Program Files\\LAAB\\laab.exe' 'mcp'");
+    expect(JSON.parse(json).mcpServers.laab.command).toBe("C:\\Program Files\\LAAB\\laab.exe");
+  });
   it("quotes paths and passes env", () => {
     const { claudeCode, json } = setupSnippets({
       listening: true,

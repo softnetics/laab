@@ -1,6 +1,6 @@
 # LAAB (ลาบ)
 
-A LINE client for macOS. It's a Tauri app (React and Rust) that talks to LINE
+A LINE client for macOS and Windows. It's a Tauri app (React and Rust) that talks to LINE
 through [line-rs](https://github.com/softnetics/line-rs). The code is in
 `desktop/`; [`desktop/README.md`](desktop/README.md) has the developer notes.
 
@@ -31,23 +31,32 @@ To build it yourself you need Rust and pnpm:
 open dist/LAAB.app
 ```
 
+On Windows, build from source in a Visual Studio Developer PowerShell with
+Rust, Node.js, pnpm and Perl installed. See [desktop development](desktop/README.md#developing).
+The Windows build produces an NSIS installer. Published GitHub releases
+currently contain the macOS package only.
+
 ## Using it
 
 Sign in with a QR code (scan it with LINE on your phone), or with your email
-or phone number. **⌘K** searches chats, messages and file names in what has
-synced so far. Right-click a chat or a message for its commands.
+or phone number. **⌘K** on macOS or **Ctrl+K** on Windows searches chats,
+messages and file names in what has synced so far. Right-click a chat or a
+message for its commands.
 
 On first launch macOS asks whether LAAB may use the Keychain. Click **Always
 Allow**; if you click Deny, LAAB can't open until you allow it. A build you
 make yourself without a Developer ID certificate is signed ad hoc, and macOS
 asks again after every new build.
 
+On Windows, LAAB keeps its database key in Windows Credential Manager.
+
 ## Your data
 
-Everything lives in `~/Library/Application Support/Laab/`:
+Everything lives in `~/Library/Application Support/Laab/` on macOS or
+`%APPDATA%\Laab\` on Windows:
 
 - `laab.sqlite` holds chats, messages, the search index and the LINE session.
-  It's encrypted with SQLCipher, and the key is in the Keychain
+  It's encrypted with SQLCipher, and the key is in the system credential store
   (`tech.softnetics.laab` / `database-key`).
 - `cache/` holds photos, videos, files and profile pictures, encrypted with
   the same key. Stickers aren't encrypted because they're public files.
@@ -70,7 +79,7 @@ The Raycast extension in `raycast/` reads the same database. It needs
   in [`desktop/README.md`](desktop/README.md#not-yet-tested-with-a-real-line-account).
 - LINE's protocol has no public documentation, so a change on LINE's side
   can break LAAB without warning.
-- Apple silicon only.
+- Published macOS packages are for Apple silicon. Windows installers can be built from source.
 
 ## Releasing
 

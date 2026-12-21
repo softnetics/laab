@@ -62,3 +62,13 @@ objc2-core-media = { version = "0.3", default-features = false, features = ["std
 objc2-image-io = { version = "0.3", default-features = false, features = ["std", "CGImageSource", "CGImageDestination", "CGImageProperties", "objc2-core-graphics"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage", "CGBitmapContext", "CGColorSpace", "CGContext"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFData", "CFDictionary", "CFString", "CFNumber", "CFURL", "CFBase", "CFCGTypes"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# SQLCipher needs libcrypto. Build it with the app on Windows.
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_System_DataExchange", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Pipes", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Foundation", "Data_Xml_Dom", "Graphics_Imaging", "Media_Editing", "Media_MediaProperties", "Storage", "Storage_Streams", "UI_Notifications", "Win32_System_WinRT", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }
+webview2-com = "0.39"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp", "tiff"] }
+rxing = { version = "0.9.4", default-features = false, features = ["decoders", "full_barcode_format_support", "encoding_rs"] }
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }

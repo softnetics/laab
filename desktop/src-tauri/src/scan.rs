@@ -30,12 +30,14 @@ pub async fn scan(app: &AppHandle, parent: Option<&tauri::WebviewWindow>) -> Opt
     dialog.show_with_result(move |r| {
         let _ = tx.send(r);
     });
-    let image = match rx.await.ok()? {
-        MessageDialogResult::Custom(label) if label == PICK => pick_image(app).await?,
-        MessageDialogResult::Custom(label) if label == SCREEN => capture_region().await?,
+    let (image, screenshot) = match rx.await.ok()? {
+        MessageDialogResult::Custom(label) if label == PICK => (pick_image(app).await?, false),
+        #[cfg(target_os = "windows")]
+        MessageDialogResult::Custom(label) if label == SCREEN => return capture_screen_code(app).await,
+        #[cfg(target_os = "macos")]
+        MessageDialogResult::Custom(label) if label == SCREEN => (capture_region().await?, true),
         _ => return None,
     };
-    let screenshot = image.starts_with(std::env::temp_dir());
     let read = tokio::task::spawn_blocking({
         let image = image.clone();
         move || read_code(&image)
@@ -66,6 +68,7 @@ async fn pick_image(app: &AppHandle) -> Option<PathBuf> {
 
 /// macOS's own region screenshot (⌘⇧4): the user drags over the code, or
 /// presses Escape and nothing is saved.
+#[cfg(target_os = "macos")]
 async fn capture_region() -> Option<PathBuf> {
     let path =
         std::env::temp_dir().join(format!("laab-scan-{}.png", crate::state::now_ms() as u64));
@@ -76,6 +79,29 @@ async fn capture_region() -> Option<PathBuf> {
         .await
         .ok()?;
     (status.success() && path.exists()).then_some(path)
+}
+
+/// Windows Snipping Tool copies the selection to the clipboard. Wait for a
+/// new clipboard image so an older clipboard image is never scanned.
+#[cfg(target_os = "windows")]
+async fn capture_screen_code(app: &AppHandle) -> Option<String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    let before = unsafe { GetClipboardSequenceNumber() };
+    std::process::Command::new("explorer.exe").arg("ms-screenclip:").spawn().ok()?;
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while tokio::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if unsafe { GetClipboardSequenceNumber() } == before { continue; }
+        let app = app.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let image = app.clipboard().read_image().ok()?;
+            let rgba = image::RgbaImage::from_raw(image.width(), image.height(), image.rgba().to_vec())?;
+            crate::windows_media::read_image_code(&image::DynamicImage::ImageRgba8(rgba))
+        }).await.ok().flatten();
+        return result;
+    }
+    None
 }
 
 /// The text of the first barcode or QR code macOS Vision finds in the
@@ -119,12 +145,17 @@ pub fn read_code(path: &Path) -> Option<String> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub fn read_code(path: &Path) -> Option<String> {
+    crate::windows_media::read_code(path)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn read_code(_path: &Path) -> Option<String> {
     None
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
 mod tests {
     use super::*;
 

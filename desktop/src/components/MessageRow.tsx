@@ -16,6 +16,7 @@ import type { MentionSpan, Message, ReactionName } from "../lib/types";
 import { notice, setUi, ui, useUi } from "../lib/ui";
 import { albumCard, postTarget } from "../lib/links";
 import { openUrl } from "../lib/open";
+import { isWindows } from "../lib/platform";
 import { viewMessage } from "../lib/viewer";
 import { Avatar } from "./Avatar";
 import { FlexCard, parseFlex } from "./FlexCard";
@@ -209,7 +210,7 @@ function FileBubble({ m, ctx }: { m: Message; ctx: RowContext }) {
       )}
       {m.filePath && (
         <button className="self-start rounded-full bg-chat px-3 py-1 text-[12px]" onClick={(e) => (e.stopPropagation(), open(true))}>
-          แสดงใน Finder
+          {isWindows ? "แสดงใน File Explorer" : "แสดงใน Finder"}
         </button>
       )}
     </div>

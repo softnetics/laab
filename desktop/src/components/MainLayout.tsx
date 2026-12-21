@@ -91,7 +91,7 @@ export function MainLayout({ chatId }: { chatId: string | null }) {
   // ⌥⌘L: LIFF DevTools. By key code, since ⌥L types "¬".
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.code === "KeyL" && e.metaKey && e.altKey && !e.shiftKey && !e.ctrlKey) {
+      if (e.code === "KeyL" && (e.metaKey || e.ctrlKey) && e.altKey && !e.shiftKey) {
         e.preventDefault();
         api.openLiffDevtools().catch((err) => notice(errorText(err)));
       }

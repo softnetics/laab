@@ -520,7 +520,21 @@ fn os_version() -> String {
         let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
         format!("{}.{}", v.majorVersion, v.minorVersion)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32;
+        }
+        let mut info = OSVERSIONINFOW { dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
+        if unsafe { RtlGetVersion(&mut info) } == 0 {
+            format!("{}.{}.{}", info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber)
+        } else {
+            "windows".into()
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         std::env::consts::OS.to_string()
     }

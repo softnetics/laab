@@ -110,6 +110,12 @@ body,
   -webkit-app-region: no-drag;
 }
 
+/* Windows uses the native title bar above the webview. */
+[data-platform="windows"] .window-strip { display: none; }
+[data-platform="windows"] [data-rail] { padding-top: 12px; }
+[data-platform="windows"] .tabs-title-inset { height: 44px; padding-top: 10px; }
+[data-platform="windows"] .list-title-inset { padding-top: 12px; }
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;

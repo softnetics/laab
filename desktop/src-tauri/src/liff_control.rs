@@ -190,7 +190,62 @@ pub async fn screenshot(w: &WebviewWindow) -> R<Vec<u8>> {
             _ => Err("couldn't take a screenshot of the LIFF window".into()),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::{
+            CapturePreviewCompletedHandler,
+            Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+        };
+        use windows::Win32::{
+            Foundation::HGLOBAL,
+            System::Com::{IStream, STREAM_SEEK_SET, StructuredStorage::CreateStreamOnHGlobal},
+        };
+
+        unsafe fn read_png(stream: &IStream) -> windows::core::Result<Vec<u8>> {
+            // SAFETY: this is the completed in-memory capture stream.
+            unsafe { stream.Seek(0, STREAM_SEEK_SET, None)?; }
+            let mut png = Vec::new();
+            loop {
+                let mut buf = [0u8; 8192];
+                let mut read = 0;
+                unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read)).ok()?; }
+                png.extend_from_slice(&buf[..read as usize]);
+                if read < buf.len() as u32 { break; }
+                if png.len() > 32 * 1024 * 1024 { return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8007000Eu32 as i32))); }
+            }
+            Ok(png)
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        w.with_webview(move |pv| {
+            let start = || -> windows::core::Result<()> {
+                // SAFETY: WebView2 and its stream are used on the UI thread.
+                unsafe {
+                    let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
+                    let saved = stream.clone();
+                    let done = tx.clone();
+                    let handler = CapturePreviewCompletedHandler::create(Box::new(move |status| {
+                        let png = status.and_then(|_| read_png(&saved)).ok();
+                        if let Some(tx) = done.lock().unwrap().take() { let _ = tx.send(png); }
+                        Ok(())
+                    }));
+                    pv.controller().CoreWebView2()?.CapturePreview(
+                        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler,
+                    )?;
+                }
+                Ok(())
+            };
+            if start().is_err() {
+                if let Some(tx) = tx.lock().unwrap().take() { let _ = tx.send(None); }
+            }
+        }).map_err(|e| e.to_string())?;
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(Some(png))) => Ok(png),
+            _ => Err("couldn't take a screenshot of the LIFF window".into()),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = w;
         Err("screenshots need macOS".into())

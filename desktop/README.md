@@ -1,16 +1,17 @@
 # LAAB desktop (Tauri)
 
-The macOS app.
+The macOS and Windows app.
 
 - **Frontend** (`src/`): React 19, TanStack Query, Router, Virtual, Hotkeys and Store, Base UI, Tailwind CSS 4, Motion.
 - **Backend** (`src-tauri/`): Rust on [line-rs](https://github.com/softnetics/line-rs).
 
 ## Where data goes
 
-Data lives in `~/Library/Application Support/Laab/`.
+Data lives in `~/Library/Application Support/Laab/` on macOS and
+`%APPDATA%\Laab\` on Windows.
 
 - `logs/laab.log` (and `laab.1.log`) is the app's log, kept under 2 MB. `crashes/` holds panic reports until the next launch sends or deletes them.
-- `laab.sqlite` is encrypted with SQLCipher. The key is 32 random bytes in the Keychain (`tech.softnetics.laab` / `database-key`, see `src-tauri/src/keychain.rs`). The LINE session is in its `session` and `kv` tables.
+- `laab.sqlite` is encrypted with SQLCipher. The key is 32 random bytes in the macOS Keychain or Windows Credential Manager (`tech.softnetics.laab` / `database-key`, see `src-tauri/src/keychain.rs`). The LINE session is in its `session` and `kv` tables.
 - Files in `cache/media` and `cache/avatars` are encrypted with AES-256-GCM in 64 KB chunks (`src-tauri/src/vault.rs`), so `media://` can decrypt just the range a `<video>` asks for. Files left over from before encryption get encrypted in the background at launch. `cache/stickers` isn't encrypted, and neither is anything in demo mode.
 - `cache/media` is capped at 2 GB (`src-tauri/src/cache.rs`). Past that, LAAB deletes the full files used least recently, before any thumbnail, until it's down to 80%, and clears the database paths that pointed at them. Signing out, or **ล้าง cache** (Clear cache) in the ⋯ menu, deletes the whole cache.
 - An unencrypted database from an older build is encrypted on first launch, and the old session files (`linejs-rs-storage.json`, `auth-token.txt`, `auth-device.txt`) are moved into it and deleted. If the Keychain key can't open the database, LAAB renames it to `laab.sqlite.unreadable-<time>` and starts fresh, and you have to sign in again.
@@ -33,7 +34,7 @@ Release builds send only if `LAAB_POSTHOG_KEY` (and optionally `LAAB_POSTHOG_HOS
 
 **MCP (ให้ AI ใช้ LAAB)…** in the ⋯ menu lets AI apps such as Claude Code, Claude Desktop and Cursor use LAAB through the [Model Context Protocol](https://modelcontextprotocol.io). It is off until you turn it on.
 
-- **Connecting**: the AI app runs `LAAB.app/Contents/MacOS/laab mcp`, which pipes stdio to the running app over `mcp.sock` in the data folder (mode 0600, there only while MCP is on). If LAAB isn't running, the bridge opens it in the background. The **เชื่อมต่อ** (Connect) tab shows the exact `claude mcp add` command and the JSON config. Code: `src-tauri/src/mcp.rs` (server, settings, approval), `mcp_tools.rs` (tools), `mcp_bridge.rs`.
+- **Connecting**: the AI app runs `laab mcp`, which pipes stdio to the running app over a Unix socket on macOS or a user-restricted named pipe on Windows. If LAAB isn't running, the bridge opens it in the background. The **เชื่อมต่อ** (Connect) tab shows the `claude mcp add` command and the JSON config. Code: `src-tauri/src/mcp.rs` (server, settings, approval), `mcp_tools.rs` (tools), `mcp_bridge.rs`.
 - **Tools** (60): read and page through messages (fetching older history from LINE as needed), search, list chats, folders, members, people, read status, announcements, notes, albums and shared media; view photos as images; capture messages as a PNG drawn the way LAAB shows them (`capture_messages`, `src/lib/capture.ts`); save attachments; translate; write a draft into the message box; send text with mentions, stickers and files; react; mark read; bot postbacks; post notes and comments; edit and unsend; mute, pin, hide, folders, announcements, albums, Keep; delete history, leave groups, block, add friends, join by link; open LIFF pages signed in as the user and drive them: read a page as text with numbered elements and a screenshot, click, type, run JavaScript, go back or forward, read its LIFF DevTools log (`src-tauri/src/liff_control.rs`). Not exposed: signing in or out, the cache, statistics.
 - **Permissions**: five groups: อ่าน (read, which includes writing drafts), ส่ง (send), จัดการ (manage), ย้อนกลับยาก (delete history, leave, block, add friend, join), and ใช้หน้า LIFF (open LIFF pages signed in as the user, read them, click, type and run JavaScript in them). Each can be ปิด (off), ถามก่อน (ask) or อนุญาต (allowed). The defaults are read allowed, send, manage and LIFF ask, the rest off. Rules for one chat, a folder, or a kind of chat (friends, groups, official accounts) override the defaults: the chat's rule wins over its folders' (the strictest folder wins), which win over the kind's. A chat with read off doesn't appear in any list or search.
 - **Ask** shows a native dialog on the main window for each call, with the chat and the text to be sent. Return picks **ไม่อนุญาต** (deny); **อนุญาตแชทนี้เสมอ** adds a chat rule allowing that group from then on.
@@ -43,7 +44,10 @@ To try it without LINE, run the demo (`LAAB_DEMO=1 pnpm tauri dev`), turn MCP on
 
 ## Developing
 
-You need Rust and pnpm.
+You need Rust, Node.js and pnpm. On Windows, also install the Visual Studio
+Desktop development with C++ tools, the Windows SDK, WebView2 Runtime and
+Perl (for example Strawberry Perl). Run builds from a Visual Studio Developer
+PowerShell so `nmake` is available. SQLCipher builds its bundled OpenSSL.
 
 ```bash
 cd desktop
@@ -56,7 +60,25 @@ pnpm test                       # vitest (UI logic)
 cd src-tauri && cargo test      # store, message conversion, LIFF, notification rules
 ```
 
-`LAAB_DATA_DIR` still uses the same Keychain key as your real data, so expect a Keychain prompt when the build is signed differently from the one you normally run. Demo mode doesn't touch the Keychain.
+In Windows PowerShell, use the following commands for demo mode and an installer.
+
+```powershell
+cd desktop
+pnpm install --frozen-lockfile
+$env:LAAB_DEMO = "1"
+pnpm tauri dev
+Remove-Item Env:LAAB_DEMO
+pnpm tauri build --bundles nsis
+```
+
+Windows installers are written to `src-tauri/target/release/bundle/nsis/`.
+The default installer is unsigned, so Windows may show a SmartScreen warning.
+The release workflow currently publishes macOS packages and updater metadata.
+Windows builds can be updated manually by rebuilding and installing a newer version.
+
+`LAAB_DATA_DIR` still uses the same system credential as your real data. On
+macOS, expect a Keychain prompt when the build is signed differently from the
+one you normally run. Demo mode doesn't access the credential store.
 
 To build the `.app`, run `./scripts/build-desktop.sh` (it takes the version from `package.json`; set `VERSION=` to override it). It writes `dist/LAAB.app`, signed with the Developer ID certificate in your Keychain if there is one and ad hoc otherwise.
 

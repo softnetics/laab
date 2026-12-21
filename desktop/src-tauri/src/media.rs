@@ -151,7 +151,14 @@ fn convert_heic(data: &[u8]) -> Option<Vec<u8>> {
         .and_then(|_| std::fs::read(&output).ok())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn convert_heic(data: &[u8]) -> Option<Vec<u8>> {
+    let file = tempfile::Builder::new().prefix("laab-heic-").suffix(".heic").tempfile().ok()?;
+    std::fs::write(file.path(), data).ok()?;
+    crate::windows_media::jpeg(&crate::windows_media::load_image(file.path())?)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn convert_heic(_: &[u8]) -> Option<Vec<u8>> {
     None
 }
@@ -376,13 +383,30 @@ pub fn extension_of(head: &[u8]) -> &'static str {
     }
 }
 
-/// A file name as the user sees it, safe to save under: only `/` and `:`
-/// (the path separators of macOS) become `_`, so the extension stays.
+/// A file name safe to save in a single directory, keeping its extension.
 pub fn clean_file_name(name: &str) -> String {
     let clean: String = name
         .chars()
-        .map(|c| if matches!(c, '/' | ':' | '\0') { '_' } else { c })
+        .map(|c| {
+            if matches!(c, '/' | ':' | '\0')
+                || (cfg!(windows) && (c.is_control() || matches!(c, '\\' | '<' | '>' | '"' | '|' | '?' | '*')))
+            {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
+    #[cfg(windows)]
+    let clean = {
+        let clean = clean.trim_end_matches([' ', '.']);
+        let stem = clean.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || ["COM", "LPT"].iter().any(|&prefix| {
+                stem.strip_prefix(prefix).is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+            });
+        if reserved { format!("_{clean}") } else { clean.to_owned() }
+    };
     match clean.trim() {
         "" | "." | ".." => "file".into(),
         _ => clean,
@@ -809,6 +833,15 @@ pub async fn download_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_names_cannot_escape_the_save_folder() {
+        assert_eq!(clean_file_name(r"..\secret.txt"), ".._secret.txt");
+        assert_eq!(clean_file_name("CON.txt"), "_CON.txt");
+        assert_eq!(clean_file_name("lpt1. "), "_lpt1");
+        assert_eq!(clean_file_name("a?b*.txt"), "a_b_.txt");
+    }
 
     #[test]
     fn sniffs_heic_apart_from_other_iso_media() {

@@ -2,6 +2,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { createStore, useStore } from "@tanstack/react-store";
+import { isWindows } from "./platform";
 
 const CHECK_EVERY_MS = 30 * 60 * 1000;
 
@@ -36,7 +37,7 @@ function checkShared() {
  *  and downloads a newer version in the background. Failures (offline,
  *  GitHub down) wait for the next check. Dev builds don't check. */
 export function startUpdateChecks() {
-  if (import.meta.env.DEV || started) return;
+  if (import.meta.env.DEV || isWindows || started) return;
   started = true;
   const run = () => checkShared().catch(() => {});
   run();
@@ -49,6 +50,7 @@ export function startUpdateChecks() {
 /** "Check for updates" in the menu. `say` gets each line for the status bar.
  *  A newer version shows up in the update bar once it has downloaded. */
 export async function checkNow(say: (line: string) => void) {
+  if (isWindows) return say("รุ่น Windows อัปเดตโดยติดตั้งเวอร์ชันใหม่ด้วยตนเอง");
   if (import.meta.env.DEV) return say("รุ่นพัฒนาไม่ตรวจหาอัปเดต");
   say("กำลังตรวจหาอัปเดต…");
   onFound = (v) => say(`กำลังดาวน์โหลด LAAB ${v}…`);

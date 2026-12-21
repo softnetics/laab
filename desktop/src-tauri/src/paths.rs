@@ -17,7 +17,7 @@ impl Paths {
         Ok(if demo {
             std::env::temp_dir().join("laab-demo")
         } else if let Some(dir) = std::env::var_os("LAAB_DATA_DIR") {
-            PathBuf::from(dir)
+            std::path::absolute(PathBuf::from(dir))?
         } else {
             dirs::data_dir()
                 .context("no Application Support folder")?
@@ -75,6 +75,14 @@ impl Paths {
 }
 
 pub fn mcp_socket(root: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        use sha2::{Digest, Sha256};
+        let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        let hash = Sha256::digest(root.to_string_lossy().to_lowercase().as_bytes());
+        PathBuf::from(format!(r"\\.\pipe\tech.softnetics.laab.{}", hex::encode(&hash[..16])))
+    }
+    #[cfg(not(target_os = "windows"))]
     root.join("mcp.sock")
 }
 
