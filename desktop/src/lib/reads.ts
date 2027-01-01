@@ -52,16 +52,37 @@ function watermark(messages: Message[], cursor: string): Message | undefined {
   return [...messages].reverse().find((m) => m.id === cursor);
 }
 
+/** Finds the last message each cursor reached, as `watermark` does, by binary
+ *  search over the ids sorted once: a group has many readers. */
+function reachedBy(messages: Message[]): (cursor: string) => number {
+  const at = new Map(messages.map((m, i) => [m.id, i]));
+  const numeric = messages.flatMap((m, pos) => (isNumericId(m.id) ? [{ id: BigInt(m.id), pos }] : []));
+  numeric.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return (cursor) => {
+    if (!isNumericId(cursor)) return at.get(cursor) ?? -1;
+    const through = BigInt(cursor);
+    let lo = 0;
+    let hi = numeric.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (numeric[mid].id <= through) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo ? numeric[lo - 1].pos : -1;
+  };
+}
+
 /** LINE's way: each of your own messages lists everyone who has read at
  *  least that far. Computed once per render: readers are sorted by how far
  *  they read, then each message takes a suffix by binary search. */
 export function readersOf(messages: Message[], cursors: Record<string, string>): Record<string, string[]> {
+  const find = reachedBy(messages);
   const reached: { user: string; pos: number }[] = [];
   for (const user of Object.keys(cursors)) {
     const cursor = cursors[user];
     if (!cursor) continue;
-    const hit = watermark(messages, cursor);
-    if (hit) reached.push({ user, pos: messages.indexOf(hit) });
+    const pos = find(cursor);
+    if (pos >= 0) reached.push({ user, pos });
   }
   reached.sort((a, b) => a.pos - b.pos || a.user.localeCompare(b.user));
   const out: Record<string, string[]> = {};

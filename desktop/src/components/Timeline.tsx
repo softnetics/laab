@@ -1,12 +1,12 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Avatar } from "./Avatar";
 import { ChevronIcon } from "./Icons";
 import { ranges } from "../lib/inChatSearch";
 import { readersOf } from "../lib/reads";
 import { dayHeader } from "../lib/time";
-import { buildRows } from "../lib/timeline";
-import type { ChatMember, Message } from "../lib/types";
+import { buildRows, ROW_WINDOW, windowStart, type Row, type WindowStart } from "../lib/timeline";
+import type { Message } from "../lib/types";
 import { setUi, ui, useUi } from "../lib/ui";
 import { MessageRow, NoticeRow, type RowContext } from "./MessageRow";
 import { readerList, type Reader } from "./ReadMark";
@@ -14,20 +14,24 @@ import { Spinner } from "./kit";
 
 const NO_READERS: Reader[] = [];
 
+interface Day {
+  id: string;
+  label: string;
+  rows: Row[];
+}
+
 export interface Older {
   state: "idle" | "loading" | "end" | "error";
   load: () => void;
 }
 
-export function Timeline({
+export const Timeline = memo(function Timeline({
   messages,
   loading,
   failed,
   older,
   reads,
   ctx,
-  members,
-  people,
   search,
   unreadFrom,
   jumpToUnread = false,
@@ -41,8 +45,6 @@ export function Timeline({
   older: Older;
   reads: Record<string, string>;
   ctx: RowContext;
-  members?: ChatMember[];
-  people: Record<string, { picture: string | null }>;
   search: { query: string; hits: string[]; index: number } | null;
   /** The first message that was unread when the chat opened: LINE draws its
    *  unread mark above it and opens the chat there (`lq1/x.java`). */
@@ -59,9 +61,17 @@ export function Timeline({
   // inside the scroller at `top-2` (same content box as the stream chips) and
   // stays there — in-flow chips that enter that band are hidden so two pills
   // never stack or drift sideways from the scrollbar.
+  const hitSet = useMemo(() => new Set(search?.hits ?? []), [search?.hits]);
+  const currentHit = search && search.hits.length ? search.hits[search.index] : null;
+  // Only the newest rows are drawn when a chat opens; scrolling up draws more.
+  // The first drawn row is kept by id, so new and older messages don't move it.
+  const [from, setFrom] = useState<WindowStart | null>(null);
+  const start = windowStart(rows, from, [focusId, currentHit, jumpToUnread ? unreadFrom : null]);
+  const startId = rows[start]?.message.id;
+  if (rows.length && startId !== from?.id) setFrom({ id: startId, time: rows[start].message.createdTime });
   const days = useMemo(() => {
-    const groups: { id: string; label: string; rows: typeof rows }[] = [];
-    for (const r of rows) {
+    const groups: Day[] = [];
+    for (const r of rows.slice(start)) {
       if (r.dayStart || !groups.length) {
         groups.push({ id: r.message.id, label: dayHeader(r.message.createdTime), rows: [r] });
       } else {
@@ -69,15 +79,13 @@ export function Timeline({
       }
     }
     return groups;
-  }, [rows]);
+  }, [rows, start]);
   // #9: place read marks once per render, not once per row.
   const marks = useMemo(() => {
     const cursors = { ...reads };
     delete cursors[ctx.me];
     return readersOf(messages, cursors);
   }, [messages, reads, ctx.group, ctx.me]);
-  const hitSet = useMemo(() => new Set(search?.hits ?? []), [search?.hits]);
-  const currentHit = search && search.hits.length ? search.hits[search.index] : null;
   const focusLoads = useRef(0);
   const previousTarget = useRef<string | null>(null);
 
@@ -169,27 +177,41 @@ export function Timeline({
   // Near the top, load older messages. Keep the same message under the
   // reader when they arrive above it.
   const fromBottomBeforeOlder = useRef<number | null>(null);
+  const drawOlder = () => {
+    const el = scroller.current;
+    if (!el || !start) return;
+    fromBottomBeforeOlder.current = el.scrollHeight - el.scrollTop;
+    const { message } = rows[Math.max(0, start - ROW_WINDOW)];
+    setFrom({ id: message.id, time: message.createdTime });
+  };
   const loadOlder = () => {
     const el = scroller.current;
     if (!el || older.state !== "idle" || !messages.length) return;
+    if (start) return drawOlder();
     fromBottomBeforeOlder.current = el.scrollHeight - el.scrollTop;
     older.load();
   };
   const firstId = messages[0]?.id;
+  const drawnFrom = useRef(startId);
   useLayoutEffect(() => {
     const el = scroller.current;
     const kept = fromBottomBeforeOlder.current;
+    const moved = drawnFrom.current !== startId;
+    drawnFrom.current = startId;
     if (!el || kept == null) return;
+    // The older page is here but not drawn yet; this runs again once it is.
+    if (!moved && start) return drawOlder();
     fromBottomBeforeOlder.current = null;
     autoUntil.current = Date.now() + 100;
     el.scrollTop = el.scrollHeight - kept;
-  }, [firstId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [firstId, startId]);
   // A chat too short to scroll asks for more on its own.
   useEffect(() => {
     const el = scroller.current;
     if (el && older.state === "idle" && el.scrollHeight <= el.clientHeight) loadOlder();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [older.state, firstId]);
+  }, [older.state, firstId, startId]);
   const onScroll = () => {
     const el = scroller.current;
     if (!el) return;
@@ -200,7 +222,8 @@ export function Timeline({
       if (unreadFrom && Date.now() > autoUntil.current) onCaughtUp?.();
     } else if (Date.now() > autoUntil.current) pinned.current = false;
     setAway(fromBottom > 400);
-    if (el.scrollTop < 300) loadOlder();
+    // Stored rows are drawn well before the top, so the reader never waits.
+    if (el.scrollTop < 300 || (start && el.scrollTop < 1500)) loadOlder();
     // Skip our own scrolls (pin-to-bottom, load-older, jump) so the chip
     // does not flash on every incoming message.
     if (Date.now() > autoUntil.current) scheduleDateChip();
@@ -268,7 +291,7 @@ export function Timeline({
     if (wanted && !messages.some((m) => m.id === wanted) && !loading && !failed) {
       if (focusLoads.current < 20 && older.state === "idle") {
         focusLoads.current += 1;
-        loadOlder();
+        older.load();
       } else if (older.state === "end" || focusLoads.current >= 20) {
         // Gone (deleted history / unsent bookmark): stop paging.
         if (focusId && wanted === focusId) setUi({ focusMessageId: null });
@@ -299,6 +322,22 @@ export function Timeline({
       };
     }
   }, [target, focusId, rows.length]);
+
+  // One list per set of readers: messages everyone read share theirs, and a
+  // row whose readers did not change keeps the same list.
+  const readerLists = useMemo(() => new Map<string, Reader[]>(), [ctx.name, ctx.picture]);
+  const readersFor = useMemo(
+    () => (id: string) => {
+      const mids = marks[id];
+      if (!mids) return NO_READERS;
+      const key = mids.join();
+      let list = readerLists.get(key);
+      if (!list) readerLists.set(key, (list = readerList(mids, ctx.name, ctx.picture)));
+      return list;
+    },
+    [marks, readerLists, ctx.name, ctx.picture],
+  );
+  const byId = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -333,50 +372,17 @@ export function Timeline({
               </button>
             </div>
           )}
-          {days.map((day) => (
-            <section key={day.id} data-day-id={day.id} data-day-label={day.label}>
-              {day.rows[0]?.dayStart && (
-                <div className="flex justify-center pt-[18px]">
-                  <span
-                    data-day-chip={day.id}
-                    aria-hidden={coveredDays.has(day.id)}
-                    className={`chip-text rounded-full bg-date-chip px-3 py-[5px] text-[12px] leading-[15px] ${
-                      coveredDays.has(day.id) ? "opacity-0" : "opacity-100"
-                    }`}
-                  >
-                    {day.label}
-                  </span>
-                </div>
-              )}
-              {day.rows.map((r) => (
-                <div key={r.message.id}>
-                  {unreadFrom && (r.message.id === unreadFrom || r.photos?.some((p) => p.id === unreadFrom)) && (
-                    <div data-unread-mark className="flex items-center gap-3 pt-[18px] text-[12px] text-secondary">
-                      <span className="h-px flex-1 bg-current opacity-30" />
-                      ข้อความที่ยังไม่ได้อ่าน
-                      <span className="h-px flex-1 bg-current opacity-30" />
-                    </div>
-                  )}
-                  {r.notice ? (
-                    <NoticeRow m={r.message} ctx={ctx} />
-                  ) : (
-                    <MessageRow
-                      m={r.message}
-                      ctx={ctx}
-                      runStart={r.runStart}
-                      photos={r.photos}
-                      readers={(() => {
-                        const id = (r.photos?.[r.photos.length - 1] ?? r.message).id;
-                        return marks[id] ? readerList(marks[id], ctx.name, people, members) : NO_READERS;
-                      })()}
-                      highlight={search && hitSet.has(r.message.id) ? ranges(r.message.text, search.query) : undefined}
-                      current={r.message.id === currentHit}
-                    />
-                  )}
-                </div>
-              ))}
-            </section>
-          ))}
+          <Days
+            days={days}
+            covered={coveredDays}
+            ctx={ctx}
+            byId={byId}
+            readersFor={readersFor}
+            unreadFrom={unreadFrom}
+            query={search?.query}
+            hits={hitSet}
+            currentHit={currentHit}
+          />
         </div>
       </div>
       {older.state === "loading" && (
@@ -423,4 +429,73 @@ export function Timeline({
       </AnimatePresence>
     </div>
   );
-}
+});
+
+/** The drawn rows. On its own so scrolling, which moves the date chip and the
+ *  jump button, does not go through every row. */
+const Days = memo(function Days({
+  days,
+  covered,
+  ctx,
+  byId,
+  readersFor,
+  unreadFrom,
+  query,
+  hits,
+  currentHit,
+}: {
+  days: Day[];
+  /** Days whose chip is under the floating one. */
+  covered: ReadonlySet<string>;
+  ctx: RowContext;
+  byId: Map<string, Message>;
+  readersFor: (messageId: string) => Reader[];
+  unreadFrom?: string | null;
+  query?: string;
+  hits: ReadonlySet<string>;
+  currentHit: string | null;
+}) {
+  return days.map((day) => (
+    // By date, not first message: drawing older rows must not remount the day.
+    <section key={day.label || day.id} data-day-id={day.id} data-day-label={day.label}>
+      {day.rows[0]?.dayStart && (
+        <div className="flex justify-center pt-[18px]">
+          <span
+            data-day-chip={day.id}
+            aria-hidden={covered.has(day.id)}
+            className={`chip-text rounded-full bg-date-chip px-3 py-[5px] text-[12px] leading-[15px] ${
+              covered.has(day.id) ? "opacity-0" : "opacity-100"
+            }`}
+          >
+            {day.label}
+          </span>
+        </div>
+      )}
+      {day.rows.map((r) => (
+        <div key={r.message.id}>
+          {unreadFrom && (r.message.id === unreadFrom || r.photos?.some((p) => p.id === unreadFrom)) && (
+            <div data-unread-mark className="flex items-center gap-3 pt-[18px] text-[12px] text-secondary">
+              <span className="h-px flex-1 bg-current opacity-30" />
+              ข้อความที่ยังไม่ได้อ่าน
+              <span className="h-px flex-1 bg-current opacity-30" />
+            </div>
+          )}
+          {r.notice ? (
+            <NoticeRow m={r.message} ctx={ctx} />
+          ) : (
+            <MessageRow
+              m={r.message}
+              ctx={ctx}
+              runStart={r.runStart}
+              photos={r.photos}
+              readers={readersFor((r.photos?.[r.photos.length - 1] ?? r.message).id)}
+              quoted={r.message.replyTo ? byId.get(r.message.replyTo) : undefined}
+              highlight={query && hits.has(r.message.id) ? ranges(r.message.text, query) : undefined}
+              current={r.message.id === currentHit}
+            />
+          )}
+        </div>
+      ))}
+    </section>
+  ));
+});

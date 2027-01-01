@@ -33,7 +33,6 @@ async function rowContext(chatId: string): Promise<RowContext> {
   const group = isGroupId(chatId);
   const members: ChatMember[] = group ? await queryClient.fetchQuery(q.members(chatId)).catch(() => []) : [];
   const me = session.profile?.mid ?? "me";
-  const cached = queryClient.getQueriesData<Message[]>({ queryKey: ["messages", chatId] }).flatMap(([, d]) => d ?? []);
   return {
     chatId,
     group,
@@ -46,7 +45,6 @@ async function rowContext(chatId: string): Promise<RowContext> {
     },
     picture: (mid) => members.find((m) => m.mid === mid)?.picture ?? people[mid]?.picture ?? null,
     loadMembers: noop,
-    find: (id) => cached.find((m) => m.id === id),
     bookmarked: () => false,
     onMarkUnreadFrom: noop,
   };
@@ -107,6 +105,7 @@ export function CaptureHost() {
 
   if (!job) return null;
   const rows = buildRows(job.messages, job.ctx.name);
+  const loaded = queryClient.getQueryData(q.messages(job.chatId).queryKey);
   return createPortal(
     // Off screen, as wide as the widest message up to a narrow chat's width.
     <div aria-hidden className="pointer-events-none fixed top-0 left-[-10000px]">
@@ -115,7 +114,7 @@ export function CaptureHost() {
           r.notice ? (
             <NoticeRow key={r.message.id} m={r.message} ctx={job.ctx} />
           ) : (
-            <MessageRow key={r.message.id} m={r.message} ctx={job.ctx} runStart={i === 0 || r.runStart} readers={[]} photos={r.photos} />
+            <MessageRow key={r.message.id} m={r.message} ctx={job.ctx} runStart={i === 0 || r.runStart} readers={[]} photos={r.photos} quoted={loaded?.find((m) => m.id === r.message.replyTo)} />
           ),
         )}
       </div>

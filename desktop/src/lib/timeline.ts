@@ -61,3 +61,33 @@ export function buildRows(messages: Message[], name: (mid: string) => string): R
   }
   return rows;
 }
+
+/** The oldest row on screen, by id, and its time in case the message goes away. */
+export interface WindowStart {
+  id: string;
+  time: number;
+}
+
+/** How many rows a chat draws when it opens, and adds per scroll to the top. */
+export const ROW_WINDOW = 80;
+
+const holds = (r: Row, id: string) => r.message.id === id || !!r.photos?.some((p) => p.id === id);
+
+/** Index of the first row to draw: `from`, or the newest `ROW_WINDOW` rows when
+ *  the chat opens. Goes back further when a row in `wanted` is older. */
+export function windowStart(rows: Row[], from: WindowStart | null, wanted: (string | null | undefined)[]): number {
+  let start = Math.max(0, rows.length - ROW_WINDOW);
+  if (from) {
+    start = rows.findIndex((r) => holds(r, from.id));
+    // Deleted, or pushed out of the loaded page: the next one after it.
+    if (start < 0) start = rows.findIndex((r) => r.message.createdTime >= from.time);
+    if (start < 0) start = Math.max(0, rows.length - ROW_WINDOW);
+  }
+  for (const id of wanted) {
+    if (!id) continue;
+    const i = rows.findIndex((r) => holds(r, id));
+    // A few rows above it, for context.
+    if (i >= 0 && i < start) start = Math.max(0, i - 10);
+  }
+  return start;
+}

@@ -37,8 +37,6 @@ export interface RowContext {
   name: (mid: string) => string;
   picture: (mid: string) => string | null;
   loadMembers: () => void;
-  /** A loaded message by id, for reply quotes. */
-  find: (id: string) => Message | undefined;
   /** Personal bookmarks in this chat (message ids). */
   bookmarked: (id: string) => boolean;
   /** Discord-style mark unread from this message (local divider + list badge). */
@@ -306,8 +304,7 @@ function MediaLinks({ items, ctx }: { items: Message[]; ctx: RowContext }) {
 }
 
 /** The quoted original above a reply, as LINE shows it. */
-function ReplyQuote({ id, ctx, mine }: { id: string; ctx: RowContext; mine: boolean }) {
-  const o = ctx.find(id);
+function ReplyQuote({ quoted: o, ctx, mine }: { quoted?: Message; ctx: RowContext; mine: boolean }) {
   const line = mine ? "border-black/15" : "border-secondary/30";
   if (!o || o.unsent) {
     return <div className={`mb-1.5 border-b pb-1.5 text-[12.5px] opacity-70 ${line}`}>(ไม่สามารถโหลดข้อความต้นฉบับได้)</div>;
@@ -454,12 +451,14 @@ function Content({
   m,
   ctx,
   tail,
+  quoted,
   highlight,
   current,
 }: {
   m: Message;
   ctx: RowContext;
   tail: boolean;
+  quoted?: Message;
   highlight?: [number, number][];
   current?: boolean;
 }) {
@@ -564,7 +563,7 @@ function Content({
   }
   return (
     <Bubble mine={m.mine} tail={tail} bookmarked={marked}>
-      {m.replyTo && <ReplyQuote id={m.replyTo} ctx={ctx} mine={m.mine} />}
+      {m.replyTo && <ReplyQuote quoted={quoted} ctx={ctx} mine={m.mine} />}
       {richText}
       {mention && <MentionCard span={mention.span} ctx={ctx} anchor={mention.el} onClose={() => setMention(null)} />}
       {link && <LinkCard url={link} chatId={ctx.chatId} mine={m.mine} />}
@@ -751,6 +750,29 @@ export const NoticeRow = memo(function NoticeRow({ m, ctx }: { m: Message; ctx: 
   return dev ? <Ctx menu={rowMenu(m, dev)}>{body}</Ctx> : body;
 });
 
+interface MessageRowProps {
+  m: Message;
+  ctx: RowContext;
+  /** Photos sent together with `m` (the first), drawn as one grid. */
+  photos?: Message[];
+  /** The message `m` replies to, if it is loaded. */
+  quoted?: Message;
+  runStart: boolean;
+  readers: Reader[];
+  highlight?: [number, number][];
+  current?: boolean;
+}
+
+/** Same props, where `photos` may be a new list of the same photos: rows are
+ *  rebuilt with every change to the chat. */
+function sameRow(a: MessageRowProps, b: MessageRowProps) {
+  const { photos: x, ...before } = a;
+  const { photos: y, ...after } = b;
+  if (x !== y && !(x && y && x.length === y.length && x.every((p, i) => p === y[i]))) return false;
+  const keys = new Set([...Object.keys(before), ...Object.keys(after)]) as Set<keyof typeof before>;
+  return [...keys].every((k) => Object.is(before[k], after[k]));
+}
+
 export const MessageRow = memo(function MessageRow({
   m,
   ctx,
@@ -759,16 +781,8 @@ export const MessageRow = memo(function MessageRow({
   highlight,
   current,
   photos,
-}: {
-  m: Message;
-  ctx: RowContext;
-  /** Photos sent together with `m` (the first), drawn as one grid. */
-  photos?: Message[];
-  runStart: boolean;
-  readers: Reader[];
-  highlight?: [number, number][];
-  current?: boolean;
-}) {
+  quoted,
+}: MessageRowProps) {
   const dev = useUi((s) => s.developerMode);
   const translation = useUi((s) => s.translations[m.id]);
   const [hover, setHover] = useState(false);
@@ -803,7 +817,7 @@ export const MessageRow = memo(function MessageRow({
         {photos && photos.length > 1 ? (
           <PhotoGrid photos={photos} ctx={ctx} />
         ) : (
-          <Content m={m} ctx={ctx} tail={tail} highlight={highlight} current={current} />
+          <Content m={m} ctx={ctx} tail={tail} quoted={quoted} highlight={highlight} current={current} />
         )}
       </Ctx>
       {translation && (
@@ -888,4 +902,4 @@ export const MessageRow = memo(function MessageRow({
       )}
     </div>
   );
-});
+}, sameRow);
