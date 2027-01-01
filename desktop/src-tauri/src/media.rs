@@ -587,7 +587,7 @@ async fn stream_video(
     if state.demo || cached_media(&state.paths.media(), id, false).is_some() {
         return None;
     }
-    let message = state.store().message(id).ok().flatten()?;
+    let message = state.reader().message(id).ok().flatten()?;
     if message.content_type != "VIDEO" {
         return None;
     }
@@ -778,7 +778,7 @@ pub async fn download_file(
     id: &str,
     file_name: Option<String>,
 ) -> Result<PathBuf> {
-    if let Some(Some(p)) = state.store().message(id)?.map(|m| m.file_path)
+    if let Some(Some(p)) = state.reader().message(id)?.map(|m| m.file_path)
         && Path::new(&p).exists()
     {
         return Ok(PathBuf::from(p));

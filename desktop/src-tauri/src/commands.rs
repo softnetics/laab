@@ -24,6 +24,17 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Runs a command's database or file work on a blocking thread. Tauri runs a
+/// command that is not `async` on the main thread, where waiting for the
+/// store (a sync may be writing) holds up the window and every other call.
+async fn off_main<T: Send + 'static>(
+    state: &S<'_>,
+    f: impl FnOnce(&AppState) -> R<T> + Send + 'static,
+) -> R<T> {
+    let s = state.inner().clone();
+    tokio::task::spawn_blocking(move || f(&s)).await.map_err(err)?
+}
+
 /// Reports a failed send (its kind only) and returns the error text.
 fn send_failed(state: &AppState, action: crate::usage::Action, e: impl Into<line_rs::Error>) -> String {
     let e = e.into();
@@ -69,29 +80,41 @@ pub struct ChatList {
 }
 
 #[tauri::command]
-pub fn chats(state: S<'_>) -> R<ChatList> {
-    let mut store = state.store();
-    let mut chats = store.chats().map_err(err)?;
-    // Old rows stored "(LINE emoji)" as plain text; redraw from the last message.
-    for chat in &mut chats {
-        if !chat.preview.contains("(LINE emoji)") {
-            continue;
-        }
-        let Some(last) = store.messages(&chat.id, 1).ok().and_then(|mut m| m.pop()) else {
-            continue;
+pub async fn chats(state: S<'_>) -> R<ChatList> {
+    off_main(&state, move |state| {
+        let (mut chats, workspaces, pins) = {
+            let store = state.reader();
+            (
+                store.chats().map_err(err)?,
+                store.workspaces().map_err(err)?,
+                store.pins().map_err(err)?,
+            )
         };
-        let next = convert::preview_line(&last);
-        if next == chat.preview {
-            continue;
+        // Old rows stored "(LINE emoji)" as plain text; redraw from the last message.
+        for chat in &mut chats {
+            if !chat.preview.contains("(LINE emoji)") {
+                continue;
+            }
+            let mut store = state.store();
+            // A sync may have saved the chat since it was read above; writing
+            // that older copy back would undo its preview and unread count.
+            let Some(mut fresh) = store.chat(&chat.id).ok().flatten() else {
+                continue;
+            };
+            if fresh.preview.contains("(LINE emoji)")
+                && let Some(last) = store.messages(&chat.id, 1).ok().and_then(|mut m| m.pop())
+            {
+                let next = convert::preview_line(&last);
+                if next != fresh.preview {
+                    fresh.preview = next;
+                    let _ = store.upsert_chats(std::slice::from_ref(&fresh));
+                }
+            }
+            *chat = fresh;
         }
-        chat.preview = next;
-        let _ = store.upsert_chats(std::slice::from_ref(chat));
-    }
-    Ok(ChatList {
-        chats,
-        workspaces: store.workspaces().map_err(err)?,
-        pins: store.pins().map_err(err)?,
+        Ok(ChatList { chats, workspaces, pins })
     })
+    .await
 }
 
 #[derive(Serialize)]
@@ -102,41 +125,53 @@ pub struct Person {
 }
 
 #[tauri::command]
-pub fn people(state: S<'_>) -> R<HashMap<String, Person>> {
-    Ok(state
-        .store()
-        .people()
-        .map_err(err)?
-        .into_iter()
-        .map(|(mid, (name, picture))| (mid, Person { name, picture }))
-        .collect())
+pub async fn people(state: S<'_>) -> R<HashMap<String, Person>> {
+    off_main(&state, move |state| {
+        Ok(state
+            .reader()
+            .people()
+            .map_err(err)?
+            .into_iter()
+            .map(|(mid, (name, picture))| (mid, Person { name, picture }))
+            .collect())
+    })
+    .await
 }
 
 /// Friends and official accounts the user added, by name.
 #[tauri::command]
-pub fn friends(state: S<'_>) -> R<Vec<crate::model::Friend>> {
-    state.store().friends().map_err(err)
+pub async fn friends(state: S<'_>) -> R<Vec<crate::model::Friend>> {
+    off_main(&state, move |state| {
+        state.reader().friends().map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn messages(state: S<'_>, chat_id: String, limit: Option<usize>) -> R<Vec<Message>> {
-    let me = state.my_mid();
-    let mut list = state
-        .store()
-        .messages(&chat_id, limit.unwrap_or(400))
-        .map_err(err)?;
-    for m in &mut list {
-        m.mentions_me = m
-            .mentions
-            .iter()
-            .any(|s| s.all || s.mid.as_deref() == Some(me.as_str()));
-    }
-    Ok(list)
+pub async fn messages(state: S<'_>, chat_id: String, limit: Option<usize>) -> R<Vec<Message>> {
+    off_main(&state, move |state| {
+        let me = state.my_mid();
+        let mut list = state
+            .reader()
+            .messages(&chat_id, limit.unwrap_or(400))
+            .map_err(err)?;
+        for m in &mut list {
+            m.mentions_me = m
+                .mentions
+                .iter()
+                .any(|s| s.all || s.mid.as_deref() == Some(me.as_str()));
+        }
+        Ok(list)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn reads(state: S<'_>, chat_id: String) -> R<HashMap<String, String>> {
-    state.store().reads(&chat_id).map_err(err)
+pub async fn reads(state: S<'_>, chat_id: String) -> R<HashMap<String, String>> {
+    off_main(&state, move |state| {
+        state.reader().reads(&chat_id).map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -255,33 +290,36 @@ pub async fn mark_read(state: S<'_>, chat_id: String, keep_unread_from: Option<b
 /// message (divider + badge, survives reopen). Without, a chat-list dot that
 /// clears on open. LINE has no such state, so nothing is sent.
 #[tauri::command]
-pub fn mark_unread(state: S<'_>, chat_id: String, message_id: Option<String>) -> R<()> {
-    let changed = if let Some(id) = message_id {
-        match state.store().message(&id).map_err(err)? {
-            Some(m) if m.chat_id == chat_id => {}
-            Some(_) => return Err("message is not in that chat".into()),
-            None => return Err(format!("no message {id} in LAAB").into()),
+pub async fn mark_unread(state: S<'_>, chat_id: String, message_id: Option<String>) -> R<()> {
+    off_main(&state, move |state| {
+        let changed = if let Some(id) = message_id {
+            match state.store().message(&id).map_err(err)? {
+                Some(m) if m.chat_id == chat_id => {}
+                Some(_) => return Err("message is not in that chat".into()),
+                None => return Err(format!("no message {id} in LAAB").into()),
+            }
+            let anchored = state
+                .store()
+                .set_unread_from(&chat_id, Some(&id))
+                .map_err(err)?;
+            // A message anchor replaces the plain chat-list mark.
+            let unmarked = state
+                .store()
+                .set_marked_unread(&chat_id, false)
+                .map_err(err)?;
+            anchored || unmarked
+        } else {
+            state
+                .store()
+                .set_marked_unread(&chat_id, true)
+                .map_err(err)?
+        };
+        if changed {
+            state.chats_changed();
         }
-        let anchored = state
-            .store()
-            .set_unread_from(&chat_id, Some(&id))
-            .map_err(err)?;
-        // A message anchor replaces the plain chat-list mark.
-        let unmarked = state
-            .store()
-            .set_marked_unread(&chat_id, false)
-            .map_err(err)?;
-        anchored || unmarked
-    } else {
-        state
-            .store()
-            .set_marked_unread(&chat_id, true)
-            .map_err(err)?
-    };
-    if changed {
-        state.chats_changed();
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -572,29 +610,34 @@ pub struct DroppedFile {
 /// can't be read are left out. Their pictures may then be shown through
 /// `media://…/dropped`.
 #[tauri::command]
-pub fn dropped_files(state: S<'_>, paths: Vec<String>) -> Vec<DroppedFile> {
-    let mut allowed = state.dropped.lock().unwrap_or_else(|e| e.into_inner());
-    if allowed.len() > 500 {
-        allowed.clear();
-    }
-    paths
-        .into_iter()
-        .filter_map(|path| {
-            let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
-            let kind = match file_kind(&path) {
-                ObjType::Image | ObjType::Gif => "image",
-                ObjType::Video => "video",
-                _ => "file",
-            };
-            allowed.insert(std::path::PathBuf::from(&path));
-            Some(DroppedFile {
-                name: file_name(&path).to_string(),
-                size: meta.len(),
-                kind,
-                path,
-            })
+pub async fn dropped_files(state: S<'_>, paths: Vec<String>) -> R<Vec<DroppedFile>> {
+    off_main(&state, move |state| {
+        Ok({
+            let mut allowed = state.dropped.lock().unwrap_or_else(|e| e.into_inner());
+            if allowed.len() > 500 {
+                allowed.clear();
+            }
+            paths
+                .into_iter()
+                .filter_map(|path| {
+                    let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+                    let kind = match file_kind(&path) {
+                        ObjType::Image | ObjType::Gif => "image",
+                        ObjType::Video => "video",
+                        _ => "file",
+                    };
+                    allowed.insert(std::path::PathBuf::from(&path));
+                    Some(DroppedFile {
+                        name: file_name(&path).to_string(),
+                        size: meta.len(),
+                        kind,
+                        path,
+                    })
+                })
+                .collect()
         })
-        .collect()
+    })
+    .await
 }
 
 /// One step of sending a pick: a file alone, or photos as one group.
@@ -1030,87 +1073,117 @@ pub async fn set_pinned(
 }
 
 #[tauri::command]
-pub fn add_workspace(state: S<'_>, name: String) -> R<Workspace> {
-    let w = state.store().add_workspace(name.trim()).map_err(err)?;
-    state.chats_changed();
-    Ok(w)
+pub async fn add_workspace(state: S<'_>, name: String) -> R<Workspace> {
+    off_main(&state, move |state| {
+        let w = state.store().add_workspace(name.trim()).map_err(err)?;
+        state.chats_changed();
+        Ok(w)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn create_folder(state: S<'_>, name: String, chat_ids: Vec<String>, from: Option<String>) -> R<Workspace> {
-    crate::usage::hit(crate::usage::Action::CreatedFolder);
-    let w = state
-        .store()
-        .create_folder(name.trim(), &chat_ids, from.as_deref())
-        .map_err(err)?;
-    state.chats_changed();
-    Ok(w)
+pub async fn create_folder(state: S<'_>, name: String, chat_ids: Vec<String>, from: Option<String>) -> R<Workspace> {
+    off_main(&state, move |state| {
+        crate::usage::hit(crate::usage::Action::CreatedFolder);
+        let w = state
+            .store()
+            .create_folder(name.trim(), &chat_ids, from.as_deref())
+            .map_err(err)?;
+        state.chats_changed();
+        Ok(w)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn move_to_folder(state: S<'_>, chat_id: String, from: Option<String>, to: Option<String>) -> R<()> {
-    state
-        .store()
-        .move_to_folder(&chat_id, from.as_deref(), to.as_deref())
-        .map_err(err)?;
-    state.chats_changed();
-    Ok(())
+pub async fn move_to_folder(state: S<'_>, chat_id: String, from: Option<String>, to: Option<String>) -> R<()> {
+    off_main(&state, move |state| {
+        state
+            .store()
+            .move_to_folder(&chat_id, from.as_deref(), to.as_deref())
+            .map_err(err)?;
+        state.chats_changed();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn rename_folder(state: S<'_>, id: String, name: String) -> R<()> {
-    state.store().rename_workspace(&id, name.trim()).map_err(err)?;
-    state.chats_changed();
-    Ok(())
+pub async fn rename_folder(state: S<'_>, id: String, name: String) -> R<()> {
+    off_main(&state, move |state| {
+        state.store().rename_workspace(&id, name.trim()).map_err(err)?;
+        state.chats_changed();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn delete_folder(state: S<'_>, id: String) -> R<()> {
-    state.store().delete_workspace(&id).map_err(err)?;
-    state.chats_changed();
-    Ok(())
+pub async fn delete_folder(state: S<'_>, id: String) -> R<()> {
+    off_main(&state, move |state| {
+        state.store().delete_workspace(&id).map_err(err)?;
+        state.chats_changed();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn search(state: S<'_>, query: String, kinds: Vec<SearchKind>) -> R<Vec<SearchHit>> {
-    crate::usage::hit(crate::usage::Action::Searched);
-    state.store().search(&query, &kinds).map_err(err)
+pub async fn search(state: S<'_>, query: String, kinds: Vec<SearchKind>) -> R<Vec<SearchHit>> {
+    off_main(&state, move |state| {
+        crate::usage::hit(crate::usage::Action::Searched);
+        state.reader().search(&query, &kinds).map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn draft(state: S<'_>, chat_id: String) -> R<Option<Draft>> {
-    state.store().draft(&chat_id).map_err(err)
+pub async fn draft(state: S<'_>, chat_id: String) -> R<Option<Draft>> {
+    off_main(&state, move |state| {
+        state.reader().draft(&chat_id).map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn set_draft(state: S<'_>, chat_id: String, draft: Draft) -> R<()> {
-    state.store().set_draft(&chat_id, &draft).map_err(err)
+pub async fn set_draft(state: S<'_>, chat_id: String, draft: Draft) -> R<()> {
+    off_main(&state, move |state| {
+        state.store().set_draft(&chat_id, &draft).map_err(err)
+    })
+    .await
 }
 
 /// Personal bookmarks of text messages. Only this Mac sees them; LINE has none.
 /// Omit `chat_id` for every bookmark, newest first.
 #[tauri::command]
-pub fn bookmarks(state: S<'_>, chat_id: Option<String>) -> R<Vec<Bookmark>> {
-    state
-        .store()
-        .bookmarks(chat_id.as_deref())
-        .map_err(err)
+pub async fn bookmarks(state: S<'_>, chat_id: Option<String>) -> R<Vec<Bookmark>> {
+    off_main(&state, move |state| {
+        state
+            .reader()
+            .bookmarks(chat_id.as_deref())
+            .map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn set_bookmark(
+pub async fn set_bookmark(
     state: S<'_>,
     chat_id: String,
     message_id: String,
     text: String,
     bookmarked: bool,
 ) -> R<bool> {
-    let on = state
-        .store()
-        .set_bookmark(&chat_id, &message_id, &text, bookmarked)
-        .map_err(err)?;
-    state.bookmarks_changed();
-    Ok(on)
+    off_main(&state, move |state| {
+        let on = state
+            .store()
+            .set_bookmark(&chat_id, &message_id, &text, bookmarked)
+            .map_err(err)?;
+        state.bookmarks_changed();
+        Ok(on)
+    })
+    .await
 }
 
 /// The raw LINE message, for the developer inspector.
@@ -1463,8 +1536,13 @@ pub fn set_analytics(state: S<'_>, on: bool) -> R<()> {
 
 /// The problem report as it would be sent, for the user to read and edit.
 #[tauri::command]
-pub fn report_preview(state: S<'_>, req: crate::report::Request) -> String {
-    crate::report::preview(&state, &req)
+pub async fn report_preview(state: S<'_>, req: crate::report::Request) -> R<String> {
+    off_main(&state, move |state| {
+        Ok({
+            crate::report::preview(state, &req)
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1524,13 +1602,21 @@ pub fn reveal_path(state: S<'_>, path: String) -> R<()> {
 
 /// Bytes used by the cache.
 #[tauri::command]
-pub fn cache_size(state: S<'_>) -> u64 {
-    crate::cache::usage(&state)
+pub async fn cache_size(state: S<'_>) -> R<u64> {
+    off_main(&state, move |state| {
+        Ok({
+            crate::cache::usage(state)
+        })
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn clear_cache(state: S<'_>) -> R<()> {
-    crate::cache::clear(&state).map_err(err)
+pub async fn clear_cache(state: S<'_>) -> R<()> {
+    off_main(&state, move |state| {
+        crate::cache::clear(state).map_err(err)
+    })
+    .await
 }
 
 #[derive(Serialize)]
@@ -2023,14 +2109,17 @@ pub async fn delete_album(state: S<'_>, chat_id: String, album_id: String) -> R<
 
 /// Delete a message from this device only, as LINE's "ลบ" does.
 #[tauri::command]
-pub fn delete_message(state: S<'_>, message_id: String) -> R<()> {
-    let chat = state.store().delete_message(&message_id).map_err(err)?;
-    if let Some(chat) = chat {
-        line::refresh_preview(&state, &chat);
-        state.messages_changed(&chat);
-        state.bookmarks_changed();
-    }
-    Ok(())
+pub async fn delete_message(state: S<'_>, message_id: String) -> R<()> {
+    off_main(&state, move |state| {
+        let chat = state.store().delete_message(&message_id).map_err(err)?;
+        if let Some(chat) = chat {
+            line::refresh_preview(state, &chat);
+            state.messages_changed(&chat);
+            state.bookmarks_changed();
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2121,20 +2210,28 @@ pub async fn rename_group(state: S<'_>, chat_id: String, name: String) -> R<()> 
 /// People invited to a group who have not joined yet (load `members`
 /// first).
 #[tauri::command]
-pub fn invitees(state: S<'_>, chat_id: String) -> R<Vec<ChatMember>> {
-    state.store().invitees(&chat_id).map_err(err)
+pub async fn invitees(state: S<'_>, chat_id: String) -> R<Vec<ChatMember>> {
+    off_main(&state, move |state| {
+        state.reader().invitees(&chat_id).map_err(err)
+    })
+    .await
 }
 
 /// Photos & videos (`media`), files (`files`) or links (`links`) of a chat.
 #[tauri::command]
-pub fn chat_media(state: S<'_>, chat_id: String, kind: String) -> R<Vec<Message>> {
-    state.store().chat_media(&chat_id, &kind).map_err(err)
+pub async fn chat_media(state: S<'_>, chat_id: String, kind: String) -> R<Vec<Message>> {
+    off_main(&state, move |state| {
+        state.reader().chat_media(&chat_id, &kind).map_err(err)
+    })
+    .await
 }
 
 /// Write text the user chose to save (บันทึกแชท) to the path they picked.
 #[tauri::command]
-pub fn save_text(path: String, text: String) -> R<()> {
-    std::fs::write(&path, text).map_err(err)
+pub async fn save_text(path: String, text: String) -> R<()> {
+    tokio::task::spawn_blocking(move || std::fs::write(&path, text).map_err(err))
+        .await
+        .map_err(err)?
 }
 
 /// Save an attachment: to Downloads (`dest` empty) or to the chosen path.

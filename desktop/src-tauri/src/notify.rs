@@ -272,7 +272,7 @@ pub fn update_badge(state: &AppState) {
         return;
     }
     let total: i64 = state
-        .store()
+        .reader()
         .chats()
         .map(|c| c.iter().map(badge_unread).sum())
         .unwrap_or(0);

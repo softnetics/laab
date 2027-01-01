@@ -18,6 +18,9 @@ pub struct AppState {
     pub demo: bool,
     pub launched_ms: f64,
     store: Mutex<Store>,
+    /// A read-only connection to the same database ([`Store::open_reader`]),
+    /// so reads don't wait behind a sync's writes. None if it would not open.
+    reader: Option<Mutex<Store>>,
     session: Mutex<Session>,
     pub line: tokio::sync::RwLock<Option<Arc<Line>>>,
     /// The chat the main window shows, and whether the app is in front.
@@ -54,13 +57,14 @@ struct ChatEvent<'a> {
 }
 
 impl AppState {
-    pub fn new(app: AppHandle, paths: Paths, demo: bool, store: Store) -> Arc<Self> {
+    pub fn new(app: AppHandle, paths: Paths, demo: bool, store: Store, reader: Option<Store>) -> Arc<Self> {
         Arc::new(Self {
             app,
             paths,
             demo,
             launched_ms: now_ms(),
             store: Mutex::new(store),
+            reader: reader.map(Mutex::new),
             session: Mutex::new(Session {
                 state: "starting".into(),
                 ..Default::default()
@@ -80,6 +84,15 @@ impl AppState {
 
     pub fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The store for reads only: writing through it fails. Falls back to the
+    /// writing connection when there is no separate one.
+    pub fn reader(&self) -> MutexGuard<'_, Store> {
+        match &self.reader {
+            Some(r) => r.lock().unwrap_or_else(|e| e.into_inner()),
+            None => self.store(),
+        }
     }
 
     pub fn session(&self) -> Session {

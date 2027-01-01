@@ -86,11 +86,12 @@ static SET_ASIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// Open the encrypted database (demo data stays unencrypted) and move any
 /// plain session files into it.
-fn open_store(paths: &paths::Paths, demo: bool) -> anyhow::Result<store::Store> {
+/// Also returns the key, for the read-only connection.
+fn open_store(paths: &paths::Paths, demo: bool) -> anyhow::Result<(store::Store, Option<String>)> {
     let db = paths.database();
     if demo {
         vault::init(None);
-        return store::Store::open(&db, None);
+        return Ok((store::Store::open(&db, None)?, None));
     }
     let key = keychain::database_key()?;
     vault::init(Some(&key));
@@ -112,7 +113,7 @@ fn open_store(paths: &paths::Paths, demo: bool) -> anyhow::Result<store::Store> 
         result => result?,
     };
     session::import_files(&store, paths)?;
-    Ok(store)
+    Ok((store, Some(key)))
 }
 
 /// A modal alert for errors that stop the app before its window opens.
@@ -177,8 +178,8 @@ pub fn run() {
             let paths = paths::Paths::resolve(demo)?;
             logfile::start(&paths.root);
             crash::install(&paths.root);
-            let mut store = match open_store(&paths, demo) {
-                Ok(store) => store,
+            let (mut store, key) = match open_store(&paths, demo) {
+                Ok(opened) => opened,
                 Err(e) => {
                     alert("เปิดข้อมูล LAAB ไม่ได้", &format!("{e:#}"));
                     return Err(e.into());
@@ -187,7 +188,11 @@ pub fn run() {
             if demo {
                 demo::seed(&mut store, &paths)?;
             }
-            let state = AppState::new(app.handle().clone(), paths, demo, store);
+            // Without it every read shares the one connection, as before.
+            let reader = store::Store::open_reader(&paths.database(), key.as_deref())
+                .inspect_err(|e| tracing::warn!("no read-only database connection: {e:#}"))
+                .ok();
+            let state = AppState::new(app.handle().clone(), paths, demo, store, reader);
             app.manage(state.clone());
             analytics::startup(&state);
             mcp::start(&state);
