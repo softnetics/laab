@@ -106,3 +106,14 @@ export const unreadLabel = (n: number) => (n > 999 ? "999+" : String(n));
 
 /** The chat with yourself is LINE's Keep Memo. */
 export const isKeepMemo = (c: Pick<Chat, "id">, me: string | undefined) => !!me && c.id === me;
+
+const names = new WeakMap<ChatList, Map<string, string>>();
+
+/** Chat id → name, for the chats that have one. Kept per list: a chat asks
+ *  for a name for every message it draws. */
+export function chatNames(list: ChatList | undefined): Map<string, string> {
+  if (!list) return new Map();
+  let map = names.get(list);
+  if (!map) names.set(list, (map = new Map(list.chats.filter((c) => c.name !== c.id).map((c) => [c.id, c.name]))));
+  return map;
+}

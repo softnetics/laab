@@ -4,9 +4,9 @@ import { useHotkey } from "@tanstack/react-hotkeys";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, errorText, messageLimit, q, queryClient, setMessageLimit, useChatList, usePeople, useSession } from "../lib/api";
-import { adjacentChat, isGroup, isKeepMemo } from "../lib/chatList";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, errorText, messageLimit, q, queryClient, setMessageLimit, useChat, usePeople, useSession } from "../lib/api";
+import { adjacentChat, chatNames, isGroup, isKeepMemo } from "../lib/chatList";
 import { findHits } from "../lib/inChatSearch";
 import { closeChat, openChat } from "../lib/nav";
 import { isSealedUnreadable } from "../lib/notices";
@@ -20,7 +20,7 @@ import { InvitationBar, MessageRequestBar } from "./GroupSheets";
 import { RichMenu } from "./RichMenu";
 import { BellSlashIcon, BookmarkIcon, ChevronIcon, CloseIcon, ExternalIcon, MoreVIcon, NoteIcon, SearchIcon, ShieldCheckIcon, SpeakerIcon } from "./Icons";
 import { popupClass, Spinner } from "./kit";
-import type { DroppedFile, OfficialBadge } from "../lib/types";
+import type { DroppedFile, Message, OfficialBadge } from "../lib/types";
 import type { RowContext } from "./MessageRow";
 import { StickerPanel } from "./StickerPanel";
 import { type Older, Timeline } from "./Timeline";
@@ -64,12 +64,14 @@ function useOlder(chatId: string, count: number): Older {
       busy.current = false;
     }
   }, [chatId, count]);
-  return { state, load };
+  return useMemo(() => ({ state, load }), [state, load]);
 }
 
-export function ChatView({ chatId, main }: { chatId: string; main: boolean }) {
-  const list = useChatList();
-  const chat = list?.chats.find((c) => c.id === chatId);
+const NO_MESSAGES: Message[] = [];
+const NO_READS: Record<string, string> = {};
+
+export const ChatView = memo(function ChatView({ chatId, main }: { chatId: string; main: boolean }) {
+  const chat = useChat(chatId);
   const session = useSession();
   const people = usePeople();
   const group = isGroup({ id: chatId, kind: chat?.kind ?? "" });
@@ -82,14 +84,17 @@ export function ChatView({ chatId, main }: { chatId: string; main: boolean }) {
     enabled: !knownName && chatId.startsWith("u"),
     staleTime: 60_000,
   });
-  const { data: messages = [], error: loadError, isPending: loadingMessages } = useQuery(q.messages(chatId));
+  const { data: messages = NO_MESSAGES, error: loadError, isPending: loadingMessages } = useQuery(q.messages(chatId));
   const older = useOlder(chatId, messages.length);
-  const { data: reads = {} } = useQuery(q.reads(chatId));
+  const { data: reads = NO_READS } = useQuery(q.reads(chatId));
   const membersQuery = useQuery({ ...q.members(chatId), enabled: false });
   const members = membersQuery.data;
+  const membersRef = useRef(membersQuery);
+  membersRef.current = membersQuery;
   const loadMembers = useCallback(() => {
-    if (group && !membersQuery.data && !membersQuery.isFetching) membersQuery.refetch();
-  }, [group, membersQuery]);
+    const { data, isFetching, refetch } = membersRef.current;
+    if (group && !data && !isFetching) refetch();
+  }, [group]);
   const composer = useRef<ComposerHandle>(null);
   const [stickers, setStickers] = useState(false);
   const [search, setSearch] = useState<{ open: boolean; query: string; debounced: string; index: number }>({
@@ -111,11 +116,8 @@ export function ChatView({ chatId, main }: { chatId: string; main: boolean }) {
   const catchingUp = useRef(false);
   const me = session?.profile?.mid ?? "";
   const signedIn = session?.state === "signed_in";
-  // The chat list changes with every message in any chat. Read it through a
-  // ref so that does not rebuild `ctx` and re-render every row here; a
-  // renamed friend shows up with the next change to this chat.
-  const listRef = useRef(list);
-  listRef.current = list;
+  const chatRef = useRef(chat);
+  chatRef.current = chat;
 
   // Tell the backend what is on screen right away; fetch after the user
   // settles on a chat for 150 ms, so arrow-key browsing stays fast.
@@ -153,7 +155,7 @@ export function ChatView({ chatId, main }: { chatId: string; main: boolean }) {
       // Ack LINE unread on focus; keep a Discord-style divider until catch-up.
       if (e.payload) {
         const anchored = !!(
-          unreadFromRef.current || listRef.current?.chats.find((c) => c.id === chatId)?.unreadFrom
+          unreadFromRef.current || chatRef.current?.unreadFrom
         );
         api.markRead(chatId, anchored).catch(() => {});
       }
@@ -169,24 +171,25 @@ export function ChatView({ chatId, main }: { chatId: string; main: boolean }) {
     if (group) loadMembers();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatId, group]);
+  const byMid = useMemo(() => new Map(members?.map((m) => [m.mid, m])), [members]);
+  // `name` and `picture` change only with the people themselves: a new one
+  // re-renders every row. The chat list changes with every message in any
+  // chat, so it is read at call time; a renamed friend changes `people` too.
   const name = useCallback(
     (mid: string) => {
       if (mid === me || mid === "me") return session?.profile?.displayName || "คุณ";
-      const c = listRef.current?.chats.find((x) => x.id === mid && x.name !== x.id);
-      return c?.name ?? members?.find((m) => m.mid === mid)?.name ?? people[mid]?.name ?? "สมาชิก";
+      return chatNames(queryClient.getQueryData(q.chats.queryKey)).get(mid) ?? byMid.get(mid)?.name ?? people[mid]?.name ?? "สมาชิก";
     },
-    [me, session?.profile?.displayName, members, people],
+    [me, session?.profile?.displayName, byMid, people],
   );
   const picture = useCallback(
-    (mid: string) => members?.find((m) => m.mid === mid)?.picture ?? people[mid]?.picture ?? null,
-    [members, people],
+    (mid: string) => byMid.get(mid)?.picture ?? people[mid]?.picture ?? null,
+    [byMid, people],
   );
   // Letter Sealing: LINE marks encrypted messages with e2eeVersion.
   const secure = useMemo(() => messages.some((m) => "e2eeVersion" in m.metadata), [messages]);
   // Sealed messages LAAB could not open, for the header menu.
   const unreadable = useMemo(() => messages.filter(isSealedUnreadable).length, [messages]);
-  const byId = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
-  const find = useCallback((id: string) => byId.get(id), [byId]);
   const { data: bookmarks = [] } = useQuery({
     queryKey: ["bookmarks", chatId],
     queryFn: () => api.bookmarks(chatId),
@@ -221,12 +224,11 @@ export function ChatView({ chatId, main }: { chatId: string; main: boolean }) {
       name,
       picture,
       loadMembers,
-      find,
       bookmarked,
       onMarkUnreadFrom,
       letterSealingStale,
     }),
-    [chatId, group, me, signedIn, session?.state, name, picture, loadMembers, find, bookmarked, onMarkUnreadFrom, letterSealingStale],
+    [chatId, group, me, signedIn, session?.state, name, picture, loadMembers, bookmarked, onMarkUnreadFrom, letterSealingStale],
   );
 
   // Debounce, newest hit first.
@@ -235,6 +237,10 @@ export function ChatView({ chatId, main }: { chatId: string; main: boolean }) {
     return () => clearTimeout(t);
   }, [search.query]);
   const hits = useMemo(() => (search.open ? findHits(messages, search.debounced) : []), [messages, search.open, search.debounced]);
+  const shownSearch = useMemo(
+    () => (search.open && search.debounced.trim() ? { query: search.debounced, hits, index: search.index } : null),
+    [search.open, search.debounced, search.index, hits],
+  );
   const step = (dir: 1 | -1) => setSearch((s) => ({ ...s, index: Math.max(0, Math.min(hits.length - 1, s.index + dir)) }));
   const searchInput = useRef<HTMLInputElement>(null);
   const openSearch = () => {
@@ -479,12 +485,10 @@ export function ChatView({ chatId, main }: { chatId: string; main: boolean }) {
         older={older}
         reads={reads}
         ctx={ctx}
-        members={members}
-        people={people}
         unreadFrom={unreadFrom}
         jumpToUnread={jumpToUnread}
         onCaughtUp={onCaughtUp}
-        search={search.open && search.debounced.trim() ? { query: search.debounced, hits, index: search.index } : null}
+        search={shownSearch}
       />
       {stickers && <StickerPanel chatId={chatId} onClose={() => setStickers(false)} />}
       {chat?.request && !chat.invited && <MessageRequestBar chat={chat} />}
@@ -533,4 +537,4 @@ export function ChatView({ chatId, main }: { chatId: string; main: boolean }) {
       )}
     </div>
   );
-}
+});

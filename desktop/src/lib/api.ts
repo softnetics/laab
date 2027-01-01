@@ -1,7 +1,9 @@
 import { invoke as tauriInvoke, type InvokeArgs, type InvokeOptions } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { QueryClient, queryOptions, useQuery } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useCallback, useEffect } from "react";
+import { coalesce, coalesceByKey } from "./coalesce";
+import { shareChatList, shareMessages } from "./share";
 import { translateTarget } from "./translate";
 import { setUi } from "./ui";
 import type { ViewerPayload } from "./viewer";
@@ -253,11 +255,15 @@ export const setMessageLimit = (chatId: string, n: number) => limits.set(chatId,
 
 export const q = {
   session: queryOptions({ queryKey: ["session"], queryFn: () => api.session().then(track) }),
-  chats: queryOptions({ queryKey: ["chats"], queryFn: api.chats }),
+  chats: queryOptions({ queryKey: ["chats"], queryFn: api.chats, structuralSharing: shareChatList }),
   people: queryOptions({ queryKey: ["people"], queryFn: api.people }),
   friends: queryOptions({ queryKey: ["friends"], queryFn: api.friends }),
   messages: (chatId: string) =>
-    queryOptions({ queryKey: ["messages", chatId], queryFn: () => api.messages(chatId, messageLimit(chatId)) }),
+    queryOptions({
+      queryKey: ["messages", chatId],
+      queryFn: () => api.messages(chatId, messageLimit(chatId)),
+      structuralSharing: shareMessages,
+    }),
   reads: (chatId: string) => queryOptions({ queryKey: ["reads", chatId], queryFn: () => api.reads(chatId) }),
   members: (chatId: string) => queryOptions({ queryKey: ["members", chatId], queryFn: () => api.members(chatId), staleTime: 5 * 60_000 }),
   stickers: queryOptions({ queryKey: ["stickers"], queryFn: api.stickers, staleTime: 10 * 60_000 }),
@@ -283,7 +289,19 @@ export function useLoginPage() {
   return loginPage;
 }
 export const useChatList = () => useQuery(q.chats).data;
-export const usePeople = () => useQuery(q.people).data ?? {};
+/** One chat of the list. Unlike `useChatList`, a change to another chat does
+ *  not re-render the caller. */
+export const useChat = (chatId: string) =>
+  useQuery({ ...q.chats, select: useCallback((list: ChatList) => list.chats.find((c) => c.id === chatId), [chatId]) }).data;
+
+const NOBODY: Record<string, Person> = {};
+export const usePeople = () => useQuery(q.people).data ?? NOBODY;
+
+const reload = (queryKey: string[]) => queryClient.invalidateQueries({ queryKey });
+const reloadChats = coalesce(() => reload(["chats"]), 100);
+// Thousands of rows that seldom change, asked for with every message.
+const reloadPeople = coalesce(() => Promise.all([reload(["people"]), reload(["friends"])]), 2000);
+const reloadMessages = coalesceByKey((chatId) => reload(["messages", chatId]), 50);
 
 /** Backend events invalidate the matching queries. */
 export function useBackendEvents() {
@@ -291,12 +309,11 @@ export function useBackendEvents() {
     const offs = [
       listen<Session>("session", (e) => queryClient.setQueryData(["session"], track(e.payload))),
       listen("chats-changed", () => {
-        queryClient.invalidateQueries({ queryKey: ["chats"] });
-        queryClient.invalidateQueries({ queryKey: ["people"] });
-        queryClient.invalidateQueries({ queryKey: ["friends"] });
+        reloadChats();
+        reloadPeople();
       }),
       listen("bookmarks-changed", () => queryClient.invalidateQueries({ queryKey: ["bookmarks"] })),
-      listen<{ chatId: string }>("messages-changed", (e) => queryClient.invalidateQueries({ queryKey: ["messages", e.payload.chatId] })),
+      listen<{ chatId: string }>("messages-changed", (e) => reloadMessages(e.payload.chatId)),
       listen("mcp-changed", () => {
         queryClient.invalidateQueries({ queryKey: ["mcp"] });
         queryClient.invalidateQueries({ queryKey: ["mcp-setup"] });

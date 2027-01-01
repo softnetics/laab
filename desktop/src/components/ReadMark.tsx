@@ -1,5 +1,4 @@
 import { useState } from "react";
-import type { ChatMember } from "../lib/types";
 import { Avatar } from "./Avatar";
 import { Popover } from "./Popover";
 
@@ -49,9 +48,7 @@ export function ReadMark({ direct, readers, onOpen }: { direct: boolean; readers
 export function readerList(
   ids: string[],
   name: (mid: string) => string,
-  people: Record<string, { picture: string | null }>,
-  members?: ChatMember[],
+  picture: (mid: string) => string | null,
 ): Reader[] {
-  const pic = (mid: string) => members?.find((m) => m.mid === mid)?.picture ?? people[mid]?.picture ?? null;
-  return ids.map((mid) => ({ mid, name: name(mid), picture: pic(mid) })).sort((a, b) => a.name.localeCompare(b.name, "th"));
+  return ids.map((mid) => ({ mid, name: name(mid), picture: picture(mid) })).sort((a, b) => a.name.localeCompare(b.name, "th"));
 }
