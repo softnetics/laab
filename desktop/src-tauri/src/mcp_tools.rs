@@ -1088,7 +1088,7 @@ async fn run(ctx: &Ctx, name: &str, args: &Value, trace: &mut Trace) -> R<Vec<Va
             } else {
                 any_read(&settings, trace, "ดูบุ๊กมาร์กทั้งหมด")?;
             }
-            let list = commands::bookmarks(st(), chat)?;
+            let list = commands::bookmarks(st(), chat).await?;
             // Bookmarks carry message text: only On, never Ask (search keeps
             // Ask chats to name-only hits).
             let out: Vec<Value> = list
@@ -1575,7 +1575,7 @@ async fn run(ctx: &Ctx, name: &str, args: &Value, trace: &mut Trace) -> R<Vec<Va
             let id = arg_str(args, "message_id")?;
             let (m, scope) = message(state, &dir, &id)?;
             gate(ctx, trace, Manage, &[scope], format!("ลบข้อความใน {} ออกจากเครื่องนี้: “{}”", dir.quoted(&m.chat_id), clip(&m.text, 200))).await?;
-            commands::delete_message(st(), id)?;
+            commands::delete_message(st(), id).await?;
             done("deleted on this Mac")
         }
         "set_muted" => {
@@ -1601,7 +1601,7 @@ async fn run(ctx: &Ctx, name: &str, args: &Value, trace: &mut Trace) -> R<Vec<Va
             let scopes: Vec<Scope> = chats.iter().map(|c| dir.scope(c)).collect();
             let list = chats.iter().map(|c| dir.quoted(c)).collect::<Vec<_>>().join(", ");
             gate(ctx, trace, Manage, &scopes, format!("สร้างโฟลเดอร์ “{name}” มี {list}")).await?;
-            let w = commands::create_folder(st(), name, chats, None)?;
+            let w = commands::create_folder(st(), name, chats, None).await?;
             Ok(text(json!({ "ok": true, "folderId": w.id })))
         }
         "move_to_folder" => {
@@ -1612,7 +1612,7 @@ async fn run(ctx: &Ctx, name: &str, args: &Value, trace: &mut Trace) -> R<Vec<Va
             scopes.extend(to.iter().chain(from.iter()).map(|f| Scope::Folder(f.clone())));
             let target = to.as_ref().and_then(|f| dir.folder_names.get(f)).map(|n| format!("เข้าโฟลเดอร์ “{n}”")).unwrap_or_else(|| "ออกจากโฟลเดอร์".into());
             gate(ctx, trace, Manage, &scopes, format!("ย้าย {} {target}", dir.quoted(&chat))).await?;
-            commands::move_to_folder(st(), chat, from, to)?;
+            commands::move_to_folder(st(), chat, from, to).await?;
             done("moved")
         }
         "rename_folder" => {
@@ -1620,14 +1620,14 @@ async fn run(ctx: &Ctx, name: &str, args: &Value, trace: &mut Trace) -> R<Vec<Va
             let name = arg_str(args, "name")?;
             let old = dir.folder_names.get(&id).cloned().ok_or("no such folder")?;
             gate(ctx, trace, Manage, &[Scope::Folder(id.clone())], format!("เปลี่ยนชื่อโฟลเดอร์ “{old}” เป็น “{name}”")).await?;
-            commands::rename_folder(st(), id, name)?;
+            commands::rename_folder(st(), id, name).await?;
             done("renamed")
         }
         "delete_folder" => {
             let id = arg_str(args, "folder_id")?;
             let old = dir.folder_names.get(&id).cloned().ok_or("no such folder")?;
             gate(ctx, trace, Manage, &[Scope::Folder(id.clone())], format!("ลบโฟลเดอร์ “{old}” (แชทในนั้นกลับไปที่รายการ)")).await?;
-            commands::delete_folder(st(), id)?;
+            commands::delete_folder(st(), id).await?;
             done("folder deleted")
         }
         "list_message_requests" => {
@@ -1704,7 +1704,7 @@ async fn run(ctx: &Ctx, name: &str, args: &Value, trace: &mut Trace) -> R<Vec<Va
             if t.is_empty() {
                 return Err("only text messages can be bookmarked".into());
             }
-            commands::set_bookmark(st(), chat, id, t.to_string(), true)?;
+            commands::set_bookmark(st(), chat, id, t.to_string(), true).await?;
             done("bookmarked")
         }
         "unbookmark_message" => {
@@ -1718,7 +1718,7 @@ async fn run(ctx: &Ctx, name: &str, args: &Value, trace: &mut Trace) -> R<Vec<Va
                 format!("เลิกบุ๊กมาร์กข้อความใน {}", dir.quoted(&chat)),
             )
             .await?;
-            commands::set_bookmark(st(), chat, id, String::new(), false)?;
+            commands::set_bookmark(st(), chat, id, String::new(), false).await?;
             done("bookmark removed")
         }
         "delete_note" => {

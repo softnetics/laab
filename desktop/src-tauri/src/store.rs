@@ -16,6 +16,22 @@ pub struct Store {
     db: Connection,
 }
 
+/// Prepared statements kept per connection (rusqlite keeps 16 by default).
+const STATEMENT_CACHE: usize = 64;
+
+/// The search index (`message_search`) gives each message the rowid it has in
+/// `messages`. FTS5 finds a row by rowid directly; by `id` it reads the whole
+/// index, which made every save slower as the history grew.
+const UNINDEX: &str =
+    "DELETE FROM message_search WHERE rowid=(SELECT rowid FROM messages WHERE id=?)";
+/// Takes the file name, then the message id.
+const INDEX: &str = "INSERT OR REPLACE INTO message_search(rowid, id, body, file_name)
+     SELECT rowid, id, body, ? FROM messages WHERE id=?";
+const CREATE_SEARCH: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS message_search USING fts5(id UNINDEXED, body, file_name, tokenize='trigram');";
+/// `PRAGMA user_version` once the index uses the rowids of `messages`.
+/// `sqlcipher_export` does not copy it, so encrypting rebuilds the index.
+const SEARCH_BY_ROWID: i64 = 1;
+
 const PLACEHOLDER_FILE_NAMES: [&str; 3] = ["[File]", "[Image]", "[Video]"];
 
 fn is_placeholder_file_name(name: Option<&str>) -> bool {
@@ -69,9 +85,24 @@ impl Store {
         }
         // Fails with SQLITE_NOTADB if the key does not match.
         db.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+        db.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
         let store = Self { db };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// A second connection to the database [`Store::open`] opened, for reads
+    /// only. In WAL mode it reads while the other connection writes, so the
+    /// chat list and messages load while a sync is saving.
+    pub fn open_reader(path: &Path, key: Option<&str>) -> Result<Self> {
+        let db = Connection::open(path)?;
+        if let Some(key) = key {
+            db.execute_batch(&format!("PRAGMA key = \"x'{key}'\";"))?;
+        }
+        db.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+        db.pragma_update(None, "query_only", "ON")?;
+        db.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
+        Ok(Self { db })
     }
 
     #[cfg(test)]
@@ -86,6 +117,9 @@ impl Store {
     fn migrate(&self) -> Result<()> {
         let db = &self.db;
         db.pragma_update(None, "journal_mode", "WAL")?;
+        // In WAL mode a commit no longer waits for the disk; a power cut can
+        // lose the last commits, never corrupt the file. They sync from LINE again.
+        db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, preview TEXT NOT NULL, activity REAL NOT NULL, unread INTEGER NOT NULL, avatar TEXT, muted INTEGER NOT NULL DEFAULT 0);
@@ -125,7 +159,6 @@ impl Store {
         }
         db.execute_batch(
             "CREATE INDEX IF NOT EXISTS message_chat_time ON messages(chat_id, created);
-             CREATE VIRTUAL TABLE IF NOT EXISTS message_search USING fts5(id UNINDEXED, body, file_name, tokenize='trigram');
              CREATE TABLE IF NOT EXISTS reads (chat_id TEXT NOT NULL, user_id TEXT NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(chat_id, user_id));
              CREATE TABLE IF NOT EXISTS workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, position INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS pins (workspace_id TEXT NOT NULL, chat_id TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(workspace_id, chat_id));
@@ -147,6 +180,7 @@ impl Store {
              -- The Raycast extension reads sender names from `people`.
              CREATE VIEW IF NOT EXISTS people AS SELECT mid AS id, name FROM users;",
         )?;
+        db.execute_batch(CREATE_SEARCH)?;
         // 1 for a friend (not blocked), 0 for anyone else we know.
         self.add_column_if_missing("users", "friend", "INTEGER")?;
         self.add_column_if_missing("members", "invited", "INTEGER NOT NULL DEFAULT 0")?;
@@ -154,6 +188,48 @@ impl Store {
         if count == 0 {
             db.execute("INSERT INTO workspaces (id,name,position) VALUES ('main', 'หลัก', 0)", [])?;
         }
+        if !self.search_index_matches()? {
+            self.rebuild_search_index()?;
+        }
+        Ok(())
+    }
+
+    /// Whether `message_search` uses the rowids of `messages`. A LAAB from
+    /// before that appends rows with rowids of their own, so going back to one
+    /// and updating again shows in the last rows.
+    fn search_index_matches(&self) -> Result<bool> {
+        let version: i64 = self
+            .db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < SEARCH_BY_ROWID {
+            return Ok(false);
+        }
+        let strays: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM (SELECT rowid AS n, id FROM message_search ORDER BY rowid DESC LIMIT 200) s
+             LEFT JOIN messages m ON m.rowid=s.n WHERE m.id IS NOT s.id",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(strays == 0)
+    }
+
+    fn rebuild_search_index(&self) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute_batch(&format!(
+            "DROP TABLE message_search;
+             {CREATE_SEARCH}
+             INSERT INTO message_search(rowid, id, body, file_name)
+                SELECT rowid, id, body, COALESCE(file_name,'') FROM messages WHERE unsent=0 ORDER BY rowid;
+             PRAGMA user_version={SEARCH_BY_ROWID};"
+        ))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Take a message out of the search index. Call it before deleting the
+    /// message: the index row is found through it.
+    fn unindex(&self, message_id: &str) -> Result<()> {
+        self.db.prepare_cached(UNINDEX)?.execute([message_id])?;
         Ok(())
     }
 
@@ -243,7 +319,7 @@ impl Store {
     }
 
     pub fn session_all(&self) -> Result<Vec<(String, String)>> {
-        let mut stmt = self.db.prepare("SELECT key, value FROM session")?;
+        let mut stmt = self.db.prepare_cached("SELECT key, value FROM session")?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -278,7 +354,7 @@ impl Store {
 
     /// Every chat's id, hidden or not.
     pub fn all_chat_ids(&self) -> Result<Vec<String>> {
-        let mut stmt = self.db.prepare("SELECT id FROM chats")?;
+        let mut stmt = self.db.prepare_cached("SELECT id FROM chats")?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -291,7 +367,7 @@ impl Store {
     fn chats_where<P: rusqlite::Params>(&self, filter: &str, params: P) -> Result<Vec<Chat>> {
         // `unread_from` is LAAB-local and left out of upsert_chats so sync cannot
         // wipe it. The count is messages from others at/after that anchor.
-        let mut stmt = self.db.prepare(&format!(
+        let mut stmt = self.db.prepare_cached(&format!(
             "SELECT id,name,kind,preview,activity,unread,avatar,muted,picture,member_count,invited,request,marked_unread,unread_from,
                 CASE WHEN unread_from IS NULL THEN 0 ELSE (
                     SELECT COUNT(*) FROM messages m
@@ -345,8 +421,7 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        self.db
-            .execute("DELETE FROM message_search WHERE id=?", [message_id])?;
+        self.unindex(message_id)?;
         self.db
             .execute("DELETE FROM reactions WHERE message_id=?", [message_id])?;
         self.db
@@ -372,7 +447,7 @@ impl Store {
             "SELECT {} FROM messages WHERE chat_id=? AND unsent=0 AND {filter} ORDER BY created DESC LIMIT 500",
             Self::MESSAGE_COLUMNS
         );
-        let mut stmt = self.db.prepare(&sql)?;
+        let mut stmt = self.db.prepare_cached(&sql)?;
         let rows = stmt.query_map([chat_id], Self::message_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -386,7 +461,7 @@ impl Store {
             [chat_id],
         )?;
         self.db.execute(
-            "DELETE FROM message_search WHERE id IN (SELECT id FROM messages WHERE chat_id=?)",
+            "DELETE FROM message_search WHERE rowid IN (SELECT rowid FROM messages WHERE chat_id=?)",
             [chat_id],
         )?;
         self.db.execute(
@@ -419,7 +494,12 @@ impl Store {
         let older = "SELECT id FROM messages WHERE chat_id=?1 AND id GLOB '[0-9]*' AND CAST(id AS INTEGER)<=?2";
         let p = params![chat_id, message_id];
         self.db
-            .execute(&format!("DELETE FROM message_search WHERE id IN ({older})"), p)?;
+            .execute(
+                &format!(
+                    "DELETE FROM message_search WHERE rowid IN (SELECT rowid FROM messages WHERE id IN ({older}))"
+                ),
+                p,
+            )?;
         self.db
             .execute(&format!("DELETE FROM reactions WHERE message_id IN ({older})"), p)?;
         self.db.execute(
@@ -540,7 +620,7 @@ impl Store {
     }
 
     fn members_where(&self, chat_id: &str, invited: bool) -> Result<Vec<ChatMember>> {
-        let mut stmt = self.db.prepare(
+        let mut stmt = self.db.prepare_cached(
             "SELECT m.mid, COALESCE(NULLIF(m.name,''), u.name, m.mid), COALESCE(m.picture, u.picture), m.invited
              FROM members m LEFT JOIN users u ON u.mid=m.mid WHERE m.chat_id=? AND m.invited=?",
         )?;
@@ -586,7 +666,7 @@ impl Store {
 
     /// Friends and official accounts the user added, by name.
     pub fn friends(&self) -> Result<Vec<Friend>> {
-        let mut stmt = self.db.prepare(
+        let mut stmt = self.db.prepare_cached(
             "SELECT mid,name,picture,COALESCE(kind,'dm') FROM users WHERE friend=1 AND name<>'' ORDER BY name",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -603,7 +683,7 @@ impl Store {
     /// mid → (display name, avatar path) for everyone we know.
     pub fn people(&self) -> Result<HashMap<String, (String, Option<String>)>> {
         let mut out = HashMap::new();
-        let mut stmt = self.db.prepare("SELECT mid,name,picture FROM users")?;
+        let mut stmt = self.db.prepare_cached("SELECT mid,name,picture FROM users")?;
         for row in stmt.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))
         })? {
@@ -613,7 +693,7 @@ impl Store {
         // 1:1 chat rows hold the friend's name and avatar too.
         let mut stmt = self
             .db
-            .prepare("SELECT id,name,avatar FROM chats WHERE id LIKE 'u%'")?;
+            .prepare_cached("SELECT id,name,avatar FROM chats WHERE id LIKE 'u%'")?;
         for row in stmt.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))
         })? {
@@ -718,7 +798,7 @@ impl Store {
                 "UPDATE messages SET body='', file_name=NULL, file_path=NULL, image_path=NULL, mentions=NULL WHERE id=? AND unsent>0",
                 [&m.id],
             )?;
-            tx.execute("DELETE FROM message_search WHERE id=?", [&m.id])?;
+            tx.prepare_cached(UNINDEX)?.execute([&m.id])?;
             // Personal bookmarks keep a copy of the text — drop it with the message.
             if m.unsent > 0 {
                 tx.execute("DELETE FROM bookmarks WHERE message_id=?", [&m.id])?;
@@ -726,7 +806,7 @@ impl Store {
             } else {
                 // The stored body: an undecrypted copy keeps the text read before.
                 tx.execute(
-                    "INSERT INTO message_search(id, body, file_name) SELECT id, body, ? FROM messages WHERE id=?",
+                    INDEX,
                     params![file_name.clone().unwrap_or_default(), m.id],
                 )?;
                 // Bookmark text is a snapshot; refresh it when the message is edited.
@@ -796,7 +876,7 @@ impl Store {
     /// The `(deliveredTime, messageId)` of a chat's oldest stored LINE message:
     /// where the next page of older history starts. Local ids are skipped.
     pub fn oldest_cursor(&self, chat_id: &str) -> Result<Option<(i64, i64)>> {
-        let mut stmt = self.db.prepare(
+        let mut stmt = self.db.prepare_cached(
             "SELECT id, created, raw FROM messages WHERE chat_id=? ORDER BY created LIMIT 20",
         )?;
         let rows = stmt.query_map([chat_id], |r| {
@@ -843,7 +923,7 @@ impl Store {
             "SELECT * FROM (SELECT {} FROM messages WHERE chat_id=? ORDER BY created DESC LIMIT ?) ORDER BY created",
             Self::MESSAGE_COLUMNS
         );
-        let mut stmt = self.db.prepare(&sql)?;
+        let mut stmt = self.db.prepare_cached(&sql)?;
         let mut list: Vec<Message> = stmt
             .query_map(params![chat_id, limit as i64], Self::message_row)?
             .collect::<rusqlite::Result<_>>()?;
@@ -857,7 +937,7 @@ impl Store {
             "SELECT * FROM (SELECT {} FROM messages WHERE chat_id=? AND created<? ORDER BY created DESC LIMIT ?) ORDER BY created",
             Self::MESSAGE_COLUMNS
         );
-        let mut stmt = self.db.prepare(&sql)?;
+        let mut stmt = self.db.prepare_cached(&sql)?;
         let mut list: Vec<Message> = stmt
             .query_map(params![chat_id, before, limit as i64], Self::message_row)?
             .collect::<rusqlite::Result<_>>()?;
@@ -869,7 +949,7 @@ impl Store {
         let sql = format!("SELECT {} FROM messages WHERE id=?", Self::MESSAGE_COLUMNS);
         let mut list: Vec<Message> = self
             .db
-            .prepare(&sql)?
+            .prepare_cached(&sql)?
             .query_map([id], Self::message_row)?
             .collect::<rusqlite::Result<_>>()?;
         self.attach_reactions(&mut list)?;
@@ -892,7 +972,7 @@ impl Store {
         chat_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, String, String)>> {
-        let mut stmt = self.db.prepare(
+        let mut stmt = self.db.prepare_cached(
             "SELECT id, chat_id, raw FROM messages
              WHERE undecrypted=1 AND raw IS NOT NULL AND unsent=0 AND (?1 IS NULL OR chat_id=?1)
              ORDER BY created DESC LIMIT ?2",
@@ -917,7 +997,7 @@ impl Store {
         }
         let mut stmt = self
             .db
-            .prepare("SELECT user_mid, type FROM reactions WHERE message_id=? ORDER BY user_mid")?;
+            .prepare_cached("SELECT user_mid, type FROM reactions WHERE message_id=? ORDER BY user_mid")?;
         for m in list.iter_mut() {
             m.reactions = stmt
                 .query_map([&m.id], |r| {
@@ -949,8 +1029,7 @@ impl Store {
             "UPDATE messages SET unsent=MAX(unsent,1), body='', file_name=NULL, file_path=NULL, image_path=NULL, mentions=NULL WHERE id=?",
             [message_id],
         )?;
-        self.db
-            .execute("DELETE FROM message_search WHERE id=?", [message_id])?;
+        self.unindex(message_id)?;
         self.db
             .execute("DELETE FROM reactions WHERE message_id=?", [message_id])?;
         self.db
@@ -963,7 +1042,7 @@ impl Store {
     pub fn synced(&self) -> Result<HashMap<String, f64>> {
         let mut stmt = self
             .db
-            .prepare("SELECT id, synced FROM chats WHERE synced IS NOT NULL")?;
+            .prepare_cached("SELECT id, synced FROM chats WHERE synced IS NOT NULL")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1015,7 +1094,7 @@ impl Store {
     /// Files stored without a name, with their raw message: E2EE files
     /// synced before LAAB read names from the encrypted payload.
     pub fn unnamed_files(&self) -> Result<Vec<(String, String, String)>> {
-        let mut stmt = self.db.prepare(
+        let mut stmt = self.db.prepare_cached(
             "SELECT id, chat_id, raw FROM messages WHERE content_type='FILE' AND file_name IS NULL AND unsent=0 AND raw IS NOT NULL",
         )?;
         let rows = stmt
@@ -1058,19 +1137,9 @@ impl Store {
             "UPDATE messages SET file_path=?, file_name=COALESCE(?, file_name) WHERE id=?",
             params![path, name, message_id],
         )?;
-        let body: String = self
-            .db
-            .query_row("SELECT body FROM messages WHERE id=?", [message_id], |r| {
-                r.get(0)
-            })
-            .optional()?
-            .unwrap_or_default();
+        self.unindex(message_id)?;
         self.db
-            .execute("DELETE FROM message_search WHERE id=?", [message_id])?;
-        self.db.execute(
-            "INSERT INTO message_search(id, body, file_name) VALUES (?,?,?)",
-            params![message_id, body, name.unwrap_or_default()],
-        )?;
+            .execute(INDEX, params![name.unwrap_or_default(), message_id])?;
         Ok(())
     }
 
@@ -1079,7 +1148,7 @@ impl Store {
     pub fn reads(&self, chat_id: &str) -> Result<HashMap<String, String>> {
         let mut stmt = self
             .db
-            .prepare("SELECT user_id, message_id FROM reads WHERE chat_id=?")?;
+            .prepare_cached("SELECT user_id, message_id FROM reads WHERE chat_id=?")?;
         let rows = stmt.query_map([chat_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
@@ -1140,13 +1209,13 @@ impl Store {
         };
         Ok(match chat_id {
             Some(chat) => {
-                let mut stmt = self.db.prepare(
+                let mut stmt = self.db.prepare_cached(
                     "SELECT chat_id, message_id, text, created_at FROM bookmarks WHERE chat_id=? ORDER BY created_at DESC",
                 )?;
                 stmt.query_map([chat], map)?.filter_map(|r| r.ok()).collect()
             }
             None => {
-                let mut stmt = self.db.prepare(
+                let mut stmt = self.db.prepare_cached(
                     "SELECT chat_id, message_id, text, created_at FROM bookmarks ORDER BY created_at DESC",
                 )?;
                 stmt.query_map([], map)?.filter_map(|r| r.ok()).collect()
@@ -1177,7 +1246,7 @@ impl Store {
     pub fn workspaces(&self) -> Result<Vec<Workspace>> {
         let mut stmt = self
             .db
-            .prepare("SELECT id,name,position FROM workspaces ORDER BY position")?;
+            .prepare_cached("SELECT id,name,position FROM workspaces ORDER BY position")?;
         let rows = stmt.query_map([], |r| {
             Ok(Workspace {
                 id: r.get(0)?,
@@ -1213,7 +1282,7 @@ impl Store {
         let mut out: HashMap<String, Vec<String>> = HashMap::new();
         let mut stmt = self
             .db
-            .prepare("SELECT workspace_id, chat_id FROM pins ORDER BY position")?;
+            .prepare_cached("SELECT workspace_id, chat_id FROM pins ORDER BY position")?;
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (ws, chat) = row?;
             out.entry(ws).or_default().push(chat);
@@ -1300,7 +1369,7 @@ impl Store {
             if has(SearchKind::Chat) {
                 let mut stmt = self
                     .db
-                    .prepare("SELECT id,name,preview FROM chats ORDER BY activity DESC LIMIT 30")?;
+                    .prepare_cached("SELECT id,name,preview FROM chats ORDER BY activity DESC LIMIT 30")?;
                 for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
                     let (chat_id, title, detail) = row?;
                     results.push(SearchHit {
@@ -1321,7 +1390,7 @@ impl Store {
                 .replace('_', "\\_")
         );
         if has(SearchKind::Chat) {
-            let mut stmt = self.db.prepare(
+            let mut stmt = self.db.prepare_cached(
                 "SELECT id,name,preview FROM chats WHERE name LIKE ? ESCAPE '\\' ORDER BY activity DESC LIMIT 30",
             )?;
             for row in stmt.query_map([&like], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
@@ -1337,7 +1406,7 @@ impl Store {
         }
         if has(SearchKind::Chat) {
             // Friends we have no chat with yet, to start one.
-            let mut stmt = self.db.prepare(
+            let mut stmt = self.db.prepare_cached(
                 "SELECT mid,name FROM users WHERE friend=1 AND name LIKE ? ESCAPE '\\'
                  AND mid NOT IN (SELECT id FROM chats) ORDER BY name LIMIT 30",
             )?;
@@ -1371,7 +1440,7 @@ impl Store {
                     vec![like.clone()],
                 )
             };
-            let mut stmt = self.db.prepare(&sql)?;
+            let mut stmt = self.db.prepare_cached(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1775,7 +1844,10 @@ mod tests {
         {
             let mut s = Store::open(&path, None).unwrap();
             s.upsert_chats(&[chat("u1", "Arthit")]).unwrap();
+            s.upsert_messages(&[msg("0", "u1", "gone", 0.0)]).unwrap();
             s.upsert_messages(&[msg("1", "u1", "สวัสดีครับ", 1.0)]).unwrap();
+            // Leaves a gap, so the copied rows may get other rowids.
+            s.delete_message("0").unwrap();
         }
         assert!(is_plaintext(&path));
         let s = Store::open(&path, Some(KEY)).unwrap();
@@ -1783,9 +1855,107 @@ mod tests {
         assert_eq!(s.chats().unwrap()[0].name, "Arthit");
         let hits = s.search("สวัสดี", &[SearchKind::Message]).unwrap();
         assert_eq!(hits.len(), 1);
+        assert_eq!(strays(&s), 0);
         drop(s);
         let bytes = std::fs::read(&path).unwrap();
         assert!(!bytes.windows(6).any(|w| w == b"Arthit"));
+    }
+
+    #[test]
+    fn the_reader_sees_writes_and_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("laab.sqlite");
+        let mut s = Store::open(&path, Some(KEY)).unwrap();
+        let mut r = Store::open_reader(&path, Some(KEY)).unwrap();
+        // A reader open in the middle of a read does not stop a write.
+        let mut stmt = r.db.prepare("SELECT id FROM chats").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        assert!(rows.next().unwrap().is_none());
+        s.upsert_chats(&[chat("u1", "Arthit")]).unwrap();
+        s.upsert_messages(&[msg("1", "u1", "สวัสดีครับ", 1.0)]).unwrap();
+        drop(rows);
+        drop(stmt);
+        assert_eq!(r.chats().unwrap()[0].name, "Arthit");
+        assert_eq!(r.messages("u1", 10).unwrap().len(), 1);
+        assert_eq!(r.search("สวัสดี", &[SearchKind::Message]).unwrap().len(), 1);
+        assert!(r.upsert_chats(&[chat("u2", "Busaba")]).is_err());
+        assert!(Store::open_reader(&path, Some(&KEY.replace('0', "f"))).is_err());
+    }
+
+    /// Index rows whose message is missing or is another message.
+    fn strays(s: &Store) -> i64 {
+        s.db.query_row(
+            "SELECT COUNT(*) FROM message_search s LEFT JOIN messages m ON m.rowid=s.rowid WHERE m.id IS NOT s.id",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn search_follows_edits_and_deletes() {
+        let mut s = Store::memory().unwrap();
+        s.upsert_chats(&[chat("u1", "Arthit"), chat("u2", "Busaba")]).unwrap();
+        let found = |s: &Store, q: &str| -> Vec<String> {
+            s.search(q, &[SearchKind::Message, SearchKind::File])
+                .unwrap()
+                .into_iter()
+                .filter_map(|h| h.message_id)
+                .collect()
+        };
+        for (id, c) in [("1", "u1"), ("2", "u1"), ("3", "u1"), ("4", "u1"), ("5", "u2")] {
+            s.upsert_messages(&[msg(id, c, &format!("hello number{id}"), 1.0)]).unwrap();
+        }
+        // Saved again, as a sync does, and edited.
+        s.upsert_messages(&[msg("2", "u1", "goodbye", 1.0)]).unwrap();
+        assert_eq!(found(&s, "goodbye"), ["2"]);
+        assert!(found(&s, "number2").is_empty());
+        s.remember_download("3", "/tmp/a", Some("invoice.pdf")).unwrap();
+        assert_eq!(found(&s, "invoice"), ["3"]);
+        s.delete_message("4").unwrap();
+        assert!(found(&s, "number4").is_empty());
+        s.remove_history_through("u1", 1).unwrap();
+        assert!(found(&s, "number1").is_empty());
+        assert_eq!(found(&s, "goodbye"), ["2"]);
+        s.delete_history("u1").unwrap();
+        assert_eq!(found(&s, "hello"), ["5"]);
+        let rows: i64 = s.db.query_row("SELECT COUNT(*) FROM message_search", [], |r| r.get(0)).unwrap();
+        assert_eq!((rows, strays(&s)), (1, 0));
+    }
+
+    #[test]
+    fn rebuilds_a_search_index_from_an_older_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("laab.sqlite");
+        // What the old code did: each save moves the message to a new last row.
+        let old_save = |s: &Store, id: &str| {
+            s.db.execute("DELETE FROM message_search WHERE id=?", [id]).unwrap();
+            s.db.execute(
+                "INSERT INTO message_search(id, body, file_name) SELECT id, body, '' FROM messages WHERE id=?",
+                [id],
+            )
+            .unwrap();
+        };
+        let mut s = Store::open(&path, Some(KEY)).unwrap();
+        s.upsert_chats(&[chat("u1", "Arthit")]).unwrap();
+        for id in ["1", "2", "3"] {
+            s.upsert_messages(&[msg(id, "u1", &format!("hello number{id}"), 1.0)]).unwrap();
+        }
+        // The first update, then going back to an old version and updating again.
+        for version in [0, SEARCH_BY_ROWID] {
+            old_save(&s, "1");
+            s.db.pragma_update(None, "user_version", version).unwrap();
+            assert_ne!(strays(&s), 0);
+            drop(s);
+            s = Store::open(&path, Some(KEY)).unwrap();
+            assert_eq!(strays(&s), 0);
+            for id in ["1", "2", "3"] {
+                let hits = s.search(&format!("number{id}"), &[SearchKind::Message]).unwrap();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].message_id.as_deref(), Some(id));
+            }
+        }
+        assert!(s.search_index_matches().unwrap());
     }
 
     #[test]
@@ -1911,5 +2081,4 @@ mod tests {
         s.upsert_messages(&[edited]).unwrap();
         assert_eq!(s.bookmarks(Some("u1")).unwrap()[0].text, "new text");
     }
-
 }
